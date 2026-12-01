@@ -41,17 +41,23 @@ namespace OpenWifi {
 
 		inline void PostState(uint64_t SerialNumber, std::shared_ptr<nlohmann::json> &Msg) {
 			std::lock_guard G(Mutex_);
+			if (!Running_ || APs_.find(SerialNumber) == APs_.end())
+				return;
 			Queue_.enqueueNotification(new VenueMessage(SerialNumber, VenueMessage::state, Msg));
 		}
 
 		inline void PostConnection(uint64_t SerialNumber, std::shared_ptr<nlohmann::json> &Msg) {
 			std::lock_guard G(Mutex_);
+			if (!Running_ || APs_.find(SerialNumber) == APs_.end())
+				return;
 			Queue_.enqueueNotification(
 				new VenueMessage(SerialNumber, VenueMessage::connection, Msg));
 		}
 
 		inline void PostHealth(uint64_t SerialNumber, std::shared_ptr<nlohmann::json> &Msg) {
 			std::lock_guard G(Mutex_);
+			if (!Running_ || APs_.find(SerialNumber) == APs_.end())
+				return;
 			Queue_.enqueueNotification(new VenueMessage(SerialNumber, VenueMessage::health, Msg));
 		}
 
@@ -68,6 +74,8 @@ namespace OpenWifi {
 		inline std::string Venue() const { return venue_id_; }
 
 	  private:
+		// Serialize lifecycle operations; receiver callbacks never take this lock.
+		std::mutex LifecycleMutex_;
 		std::mutex Mutex_;
 		std::string boardId_;
 		std::string venue_id_;

@@ -32,8 +32,11 @@ namespace OpenWifi {
 		if (!StorageService()->BoardsDB().GetRecord("id", id, B)) {
 			return NotFound();
 		}
+		// Remove the durable board before deregistration; otherwise the coordinator
+		// could read the still-present row and recreate the watcher after StopBoard.
+		if (!StorageService()->BoardsDB().DeleteRecord("id", id))
+			return InternalError(RESTAPI::Errors::InternalError);
 		VenueCoordinator()->StopBoard(id);
-		StorageService()->BoardsDB().DeleteRecord("id", id);
 		StorageService()->TimePointsDB().DeleteBoard(id);
 		return OK();
 	}

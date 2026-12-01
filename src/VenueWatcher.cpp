@@ -3,6 +3,9 @@
 //
 
 #include "VenueWatcher.h"
+
+#include <algorithm>
+#include <iterator>
 #include "DeviceStatusReceiver.h"
 #include "HealthReceiver.h"
 #include "StateReceiver.h"
@@ -10,6 +13,9 @@
 namespace OpenWifi {
 
 	void VenueWatcher::Start() {
+		std::lock_guard Lifecycle(LifecycleMutex_);
+		if (Running_)
+			return;
 		poco_notice(Logger(), "Starting...");
 		{
 			std::lock_guard G(Mutex_);
@@ -17,6 +23,7 @@ namespace OpenWifi {
 				auto ap = std::make_shared<AP>(mac, venue_id_, boardId_, Logger());
 				APs_[mac] = ap;
 			}
+			Running_ = true;
 		}
 
 		for (const auto &i : SerialNumbers_)
@@ -28,22 +35,35 @@ namespace OpenWifi {
 	}
 
 	void VenueWatcher::Stop() {
+		std::lock_guard Lifecycle(LifecycleMutex_);
+		if (!Running_)
+			return;
 		poco_notice(Logger(), "Stopping...");
-		Running_ = false;
-		Queue_.wakeUpAll();
-		Worker_.join();
+		{
+			std::lock_guard G(Mutex_);
+			Running_ = false;
+		}
+		// Never hold Mutex_ while acquiring a receiver's registry lock.
 		for (const auto &i : SerialNumbers_)
 			StateReceiver()->DeRegister(i, this);
 		DeviceStatusReceiver()->DeRegister(this);
 		HealthReceiver()->DeRegister(this);
+		Queue_.wakeUpAll();
+		Worker_.join();
+		Queue_.clear();
+		{
+			std::lock_guard G(Mutex_);
+			APs_.clear();
+		}
 		poco_notice(Logger(), "Stopped...");
 	}
 
 	void VenueWatcher::run() {
 		Utils::SetThreadName("venue-watch");
-		Running_ = true;
-		Poco::AutoPtr<Poco::Notification> Msg(Queue_.waitDequeueNotification());
-		while (Msg && Running_) {
+		while (Running_) {
+			Poco::AutoPtr<Poco::Notification> Msg(Queue_.waitDequeueNotification(1000));
+			if (!Msg || !Running_)
+				continue;
 			auto MsgContent = dynamic_cast<VenueMessage *>(Msg.get());
 			if (MsgContent != nullptr) {
 				try {
@@ -77,40 +97,39 @@ namespace OpenWifi {
 				}
 			} else {
 			}
-			Msg = Queue_.waitDequeueNotification();
 		}
 	}
 
 	void VenueWatcher::ModifySerialNumbers(const std::vector<uint64_t> &SerialNumbers) {
-		std::lock_guard G(Mutex_);
-
-		std::vector<uint64_t> Diff;
-		std::set_symmetric_difference(SerialNumbers_.begin(), SerialNumbers_.end(),
-									  SerialNumbers.begin(), SerialNumbers.end(),
-									  std::inserter(Diff, Diff.begin()));
-
-		std::vector<uint64_t> ToRemove;
-		std::set_intersection(SerialNumbers_.begin(), SerialNumbers_.end(), Diff.begin(),
-							  Diff.end(), std::inserter(ToRemove, ToRemove.begin()));
-
-		std::vector<uint64_t> ToAdd;
-		std::set_intersection(SerialNumbers.begin(), SerialNumbers.end(), Diff.begin(), Diff.end(),
-							  std::inserter(ToAdd, ToAdd.begin()));
-
-		for (const auto &i : ToRemove) {
+		std::lock_guard Lifecycle(LifecycleMutex_);
+		if (!Running_)
+			return;
+		auto Devices = SerialNumbers;
+		std::sort(Devices.begin(), Devices.end());
+		Devices.erase(std::unique(Devices.begin(), Devices.end()), Devices.end());
+		std::vector<uint64_t> ToRemove, ToAdd;
+		{
+			std::lock_guard G(Mutex_);
+			std::set_difference(SerialNumbers_.begin(), SerialNumbers_.end(),
+								Devices.begin(), Devices.end(), std::back_inserter(ToRemove));
+			std::set_difference(Devices.begin(), Devices.end(),
+								SerialNumbers_.begin(), SerialNumbers_.end(), std::back_inserter(ToAdd));
+			// Preserve AP objects (and base statistics) for unchanged membership.
+			for (const auto &i : ToRemove)
+				APs_.erase(i);
+			for (const auto &i : ToAdd)
+				APs_[i] = std::make_shared<AP>(i, venue_id_, boardId_, Logger());
+			SerialNumbers_ = Devices;
+			if (APs_.empty())
+				Queue_.clear();
+		}
+		// Dispatch holds a receiver lock then takes Mutex_. Do not invert that order.
+		for (const auto &i : ToRemove)
 			StateReceiver()->DeRegister(i, this);
-			APs_.erase(i);
-		}
-		for (const auto &i : ToAdd) {
+		for (const auto &i : ToAdd)
 			StateReceiver()->Register(i, this);
-			auto ap = std::make_shared<AP>(i, venue_id_, boardId_, Logger());
-			APs_[i] = ap;
-		}
-
-		HealthReceiver()->Register(SerialNumbers, this);
-		DeviceStatusReceiver()->Register(SerialNumbers, this);
-
-		SerialNumbers_ = SerialNumbers;
+		HealthReceiver()->Register(Devices, this);
+		DeviceStatusReceiver()->Register(Devices, this);
 	}
 
 	void VenueWatcher::GetDevices(std::vector<AnalyticsObjects::DeviceInfo> &DIL) {

@@ -14,6 +14,7 @@ namespace OpenWifi {
 	int VenueCoordinator::Start() {
 		poco_notice(Logger(), "Starting...");
 		GetBoardList();
+		Running_ = true;
 		Worker_.start(*this);
 
 		ReconcileTimerCallback_ = std::make_unique<Poco::TimerCallback<VenueCoordinator>>(
@@ -30,7 +31,12 @@ namespace OpenWifi {
 		Utils::SetThreadName("brd-refresh");
 
 		poco_information(Logger(), "Starting to reconcile board information.");
-		for (const auto &[board_id, watcher] : Watchers_) {
+		// UpdateBoard can retire (erase) a watcher. Iterate a stable list of IDs.
+		std::vector<std::string> BoardIds;
+		BoardIds.reserve(Watchers_.size());
+		for (const auto &Entry : Watchers_)
+			BoardIds.push_back(Entry.first);
+		for (const auto &board_id : BoardIds) {
 			poco_information(Logger(), fmt::format("Updating: {}", board_id));
 			UpdateBoard(board_id);
 		}
@@ -50,15 +56,23 @@ namespace OpenWifi {
 	void VenueCoordinator::Stop() {
 		poco_notice(Logger(), "Stopping...");
 		Running_ = false;
-		Worker_.wakeUp();
+		ReconcileTimerTimer_.stop();
 		Worker_.wakeUp();
 		Worker_.join();
+		{
+			std::lock_guard G(Mutex_);
+			while (!Watchers_.empty()) {
+				const auto BoardId = Watchers_.begin()->first;
+				StopBoard(BoardId);
+			}
+			ExistingBoards_.clear();
+			BoardsToWatch_.clear();
+		}
 		poco_notice(Logger(), "Stopped...");
 	}
 
 	void VenueCoordinator::run() {
 		Utils::SetThreadName("venue-coord");
-		Running_ = true;
 		while (Running_) {
 			Poco::Thread::trySleep(60000);
 			if (!Running_)
@@ -69,6 +83,10 @@ namespace OpenWifi {
 
 			if (!BoardsToWatch_.empty()) {
 				for (const auto &board_to_start : BoardsToWatch_) {
+					if (board_to_start.venueList.empty()) {
+						StopBoard(board_to_start.info.id);
+						continue;
+					}
 					bool VenueExists = true;
 					if (!Watching(board_to_start.info.id)) {
 						StartBoard(board_to_start);
@@ -107,10 +125,7 @@ namespace OpenWifi {
 			return true;
 		}
 
-		if (!VenueExists) {
-			RetireBoard(B);
-		}
-
+		// StartBoard/UpdateBoard own retirement. Do not retire twice.
 		return false;
 	}
 
@@ -148,15 +163,28 @@ namespace OpenWifi {
 			it->second->Stop();
 			Watchers_.erase(it);
 		}
+		ExistingBoards_.erase(id);
 	}
 
 	void VenueCoordinator::UpdateBoard(const std::string &id) {
+		// Serialize the DB read and watcher membership changes with StopBoard/run.
+		std::lock_guard G(Mutex_);
 		AnalyticsObjects::BoardInfo B;
 		if (StorageService()->BoardsDB().GetRecord("id", id, B)) {
+			if (B.venueList.empty()) {
+				StopBoard(id);
+				return;
+			}
 			std::vector<uint64_t> Devices;
 			bool VenueExists = true;
 			if (GetDevicesForBoard(B, Devices, VenueExists)) {
-				std::lock_guard G(Mutex_);
+				const auto Watcher = Watchers_.find(id);
+				if (Watcher != Watchers_.end() && Watcher->second->Venue() != B.venueList[0].id) {
+					// Venue identity is immutable in a watcher/AP; rebuild on a venue move.
+					StopBoard(id);
+					StartBoard(B);
+					return;
+				}
 				auto it = ExistingBoards_.find(id);
 				if (it != ExistingBoards_.end()) {
 					if (it->second != Devices) {
