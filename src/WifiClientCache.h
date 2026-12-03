@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "WifiClientCacheIndex.h"
 #include "Poco/Timer.h"
 #include "framework/SubSystemServer.h"
 
@@ -26,8 +27,7 @@ namespace OpenWifi {
 			auto It = Cache_.find(venueId);
 			if (It == Cache_.end())
 				return false;
-			return std::find(It->second.SNs_.begin(), It->second.SNs_.end(), SerialNumber) !=
-				   It->second.SNs_.end();
+			return std::binary_search(It->second.SNs_.begin(), It->second.SNs_.end(), SerialNumber);
 		}
 
 		static inline std::string ReverseSerialNumber(const std::string &S) {
@@ -38,16 +38,10 @@ namespace OpenWifi {
 		void onTimer(Poco::Timer &timer);
 
 	  private:
-		struct Cache {
-			std::vector<uint64_t> SNs_;
-			std::vector<uint64_t> Reverse_SNs_;
-		};
-		std::map<std::string, Cache> Cache_;
+		WifiCacheIndex::Snapshot Cache_;
+		WifiCacheIndex::RefreshJournal Refresh_;
 		Poco::Timer Timer_;
 		std::unique_ptr<Poco::TimerCallback<WifiClientCache>> TimerCallback_;
-
-		void AddSerialNumber(const std::string &venueId, const std::string &S,
-							 std::lock_guard<std::recursive_mutex> &G);
 
 		void ReturnNumbers(const std::string &S, uint HowMany, const std::vector<uint64_t> &SNArr,
 						   std::vector<uint64_t> &A, bool ReverseResult);

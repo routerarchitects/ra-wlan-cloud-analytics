@@ -67,14 +67,17 @@ namespace OpenWifi {
 				if (!Running_ || It == Notifiers_.end() || It->second.empty())
 					continue;
 				// Move the state out of the parsed message instead of deep-copying it.
-				auto State = std::make_shared<nlohmann::json>(std::move(payload["state"]));
+				auto State = std::make_shared<const nlohmann::json>(std::move(payload["state"]));
 				// Hold the registry lock while using raw watcher pointers. Stop/modify
 				// never acquires a receiver lock while holding the watcher mutex.
 				for (auto *Watcher : It->second)
 					Watcher->PostState(*Serial, State);
 			} catch (const Poco::Exception &E) {
-				Logger().log(E);
+				if (TelemetryFilter::ShouldReportReceiverError())
+					Logger().log(E);
 			} catch (...) {
+				if (TelemetryFilter::ShouldReportReceiverError())
+					poco_warning(Logger(), "Telemetry receiver processing failed; message discarded.");
 			}
 		}
 	}

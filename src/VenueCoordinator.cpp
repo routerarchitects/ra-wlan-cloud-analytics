@@ -4,6 +4,7 @@
 
 #include "VenueCoordinator.h"
 #include "StorageService.h"
+#include "TelemetryFilter.h"
 #include "VenueWatcher.h"
 #include "fmt/core.h"
 #include "framework/MicroServiceFuncs.h"
@@ -115,13 +116,21 @@ namespace OpenWifi {
 
 		if (SDK::Prov::Venue::GetDevices(nullptr, B.venueList[0].id,
 										 B.venueList[0].monitorSubVenues, VDL, VenueExists)) {
-			Devices.clear();
+			// Reject an invalid discovery snapshot as a whole. Do not remove valid
+			// registrations merely because provisioning returned malformed data.
+			std::vector<uint64_t> Validated;
+			Validated.reserve(VDL.devices.size());
 			for (const auto &device : VDL.devices) {
-				Devices.push_back(Utils::SerialNumberToInt(device));
+				const auto Serial = TelemetryFilter::ParseSerial(device);
+				if (!Serial) {
+					poco_warning(Logger(), "Invalid device serial in venue discovery; keeping existing membership.");
+					return false;
+				}
+				Validated.push_back(*Serial);
 			}
-			std::sort(Devices.begin(), Devices.end());
-			auto LastDevice = std::unique(Devices.begin(), Devices.end());
-			Devices.erase(LastDevice, Devices.end());
+			std::sort(Validated.begin(), Validated.end());
+			Validated.erase(std::unique(Validated.begin(), Validated.end()), Validated.end());
+			Devices.swap(Validated);
 			return true;
 		}
 
@@ -137,13 +146,7 @@ namespace OpenWifi {
 		std::vector<uint64_t> Devices;
 		if (GetDevicesForBoard(B, Devices, VenueExists)) {
 			std::lock_guard G(Mutex_);
-			ExistingBoards_[B.info.id] = Devices;
-			Watchers_[B.info.id] =
-				std::make_shared<VenueWatcher>(B.info.id, B.venueList[0].id, Logger(), Devices);
-			Watchers_[B.info.id]->Start();
-			poco_information(Logger(), fmt::format("Started board {} for venue {}", B.info.name,
-												   B.venueList[0].id));
-			return true;
+			return StartBoardWithDevices(B, Devices);
 		}
 
 		if (!VenueExists) {
@@ -153,6 +156,17 @@ namespace OpenWifi {
 
 		poco_information(Logger(), fmt::format("Could not start board {}", B.info.name));
 		return false;
+	}
+
+	bool VenueCoordinator::StartBoardWithDevices(const AnalyticsObjects::BoardInfo &B,
+												 const std::vector<uint64_t> &Devices) {
+		ExistingBoards_[B.info.id] = Devices;
+		Watchers_[B.info.id] =
+			std::make_shared<VenueWatcher>(B.info.id, B.venueList[0].id, Logger(), Devices);
+		Watchers_[B.info.id]->Start();
+		poco_information(Logger(), fmt::format("Started board {} for venue {}", B.info.name,
+											   B.venueList[0].id));
+		return true;
 	}
 
 	void VenueCoordinator::StopBoard(const std::string &id) {
@@ -182,7 +196,7 @@ namespace OpenWifi {
 				if (Watcher != Watchers_.end() && Watcher->second->Venue() != B.venueList[0].id) {
 					// Venue identity is immutable in a watcher/AP; rebuild on a venue move.
 					StopBoard(id);
-					StartBoard(B);
+					StartBoardWithDevices(B, Devices);
 					return;
 				}
 				auto it = ExistingBoards_.find(id);
@@ -226,12 +240,13 @@ namespace OpenWifi {
 			poco_information(Logger(), fmt::format("Board {} does not seem to exist", id));
 	}
 
-	void VenueCoordinator::GetDevices(std::string &id, AnalyticsObjects::DeviceInfoList &DIL) {
+	void VenueCoordinator::GetDevices(std::string &id, AnalyticsObjects::DeviceInfoList &DIL,
+									  uint64_t offset, uint64_t limit) {
 		std::lock_guard G(Mutex_);
 
 		auto it = Watchers_.find(id);
 		if (it != end(Watchers_)) {
-			it->second->GetDevices(DIL.devices);
+			it->second->GetDevices(DIL.devices, offset, limit);
 		}
 	}
 } // namespace OpenWifi

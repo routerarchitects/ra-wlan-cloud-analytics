@@ -17,14 +17,14 @@ namespace OpenWifi {
 		enum MsgType { connection, state, health };
 
 		explicit VenueMessage(uint64_t SerialNumber, MsgType Msg,
-							  std::shared_ptr<nlohmann::json> &M)
+							  const std::shared_ptr<const nlohmann::json> &M)
 			: Payload_(M), Type_(Msg), SerialNumber_(SerialNumber) {}
-		inline std::shared_ptr<nlohmann::json> &Payload() { return Payload_; }
+		inline const std::shared_ptr<const nlohmann::json> &Payload() const { return Payload_; }
 		inline auto SerialNumber() { return SerialNumber_; }
 		inline uint64_t Type() { return Type_; }
 
 	  private:
-		std::shared_ptr<nlohmann::json> Payload_;
+		std::shared_ptr<const nlohmann::json> Payload_;
 		MsgType Type_;
 		uint64_t SerialNumber_ = 0;
 	};
@@ -39,14 +39,14 @@ namespace OpenWifi {
 			SerialNumbers_.erase(last, SerialNumbers_.end());
 		}
 
-		inline void PostState(uint64_t SerialNumber, std::shared_ptr<nlohmann::json> &Msg) {
+		inline void PostState(uint64_t SerialNumber, const std::shared_ptr<const nlohmann::json> &Msg) {
 			std::lock_guard G(Mutex_);
 			if (!Running_ || APs_.find(SerialNumber) == APs_.end())
 				return;
 			Queue_.enqueueNotification(new VenueMessage(SerialNumber, VenueMessage::state, Msg));
 		}
 
-		inline void PostConnection(uint64_t SerialNumber, std::shared_ptr<nlohmann::json> &Msg) {
+		inline void PostConnection(uint64_t SerialNumber, const std::shared_ptr<const nlohmann::json> &Msg) {
 			std::lock_guard G(Mutex_);
 			if (!Running_ || APs_.find(SerialNumber) == APs_.end())
 				return;
@@ -54,7 +54,7 @@ namespace OpenWifi {
 				new VenueMessage(SerialNumber, VenueMessage::connection, Msg));
 		}
 
-		inline void PostHealth(uint64_t SerialNumber, std::shared_ptr<nlohmann::json> &Msg) {
+		inline void PostHealth(uint64_t SerialNumber, const std::shared_ptr<const nlohmann::json> &Msg) {
 			std::lock_guard G(Mutex_);
 			if (!Running_ || APs_.find(SerialNumber) == APs_.end())
 				return;
@@ -67,7 +67,9 @@ namespace OpenWifi {
 		void run() final;
 		inline Poco::Logger &Logger() { return Logger_; }
 		void ModifySerialNumbers(const std::vector<uint64_t> &SerialNumbers);
-		void GetDevices(std::vector<AnalyticsObjects::DeviceInfo> &DI);
+		// limit == 0 is the internal all-devices mode, retained for existing callers.
+		void GetDevices(std::vector<AnalyticsObjects::DeviceInfo> &DI,
+						uint64_t offset = 0, uint64_t limit = 0);
 
 		void GetBandwidth(uint64_t start, uint64_t end, uint64_t interval,
 						  AnalyticsObjects::BandwidthAnalysis &BW);

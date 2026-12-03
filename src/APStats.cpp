@@ -8,6 +8,8 @@
 #include "dict_ssid.h"
 #include "fmt/format.h"
 #include "framework/utils.h"
+#include <cstdlib>
+#include <utility>
 
 namespace OpenWifi {
 
@@ -32,7 +34,7 @@ namespace OpenWifi {
 	void GetJSON(const char *field1, const char *field2, const nlohmann::json &doc, T &v,
 				 const T &def) {
 		if (doc.contains(field1) && !doc[field1].is_null()) {
-			auto subDoc = doc[field1];
+			const auto &subDoc = doc[field1];
 			if (subDoc.contains(field2) && !subDoc[field2].is_null()) {
 				v = subDoc[field2].get<T>();
 				return;
@@ -107,44 +109,84 @@ namespace OpenWifi {
 		return 2;
 	}
 
-	void AP::UpdateStats(const std::shared_ptr<nlohmann::json> &State) {
-		DI_.states++;
-		DI_.connected = true;
+	void AP::UpdateStats(const std::shared_ptr<const nlohmann::json> &State) {
+		// Work on a local snapshot; never hold InfoMutex_ during DB writes.
+		auto DI = Info();
+		DI.states++;
+		// A newly created watcher can learn about an already connected AP from state.
+		// Once a disconnect is observed, only a connection-topic event may reopen it.
+		DI.connected = LiveState_.AcceptsLiveTelemetry();
 
 		AnalyticsObjects::DeviceTimePoint DTP;
-		poco_trace(Logger(), fmt::format("{}: stats message.", DI_.serialNumber));
+		const nlohmann::json EmptyJson;
+		poco_trace(Logger(), fmt::format("{}: stats message.", DI.serialNumber));
+
+		// Test-only batching: retain the current single-row behaviour unless
+		// explicitly enabled with PostgreSQL. Keep buffers local to one state.
+		static const bool enableBatch = [] {
+			const auto *value = std::getenv("OWANALYTICS_TEST_CLIENT_BATCH");
+			return value && std::string(value) == "1";
+		}();
+		auto &history = StorageService()->WifiClientHistoryDB();
+		const bool batch = enableBatch && history.SupportsClientBatch();
+		std::vector<AnalyticsObjects::WifiClientHistory> pendingClients;
+		auto flushClients = [&] {
+			if (pendingClients.empty()) return;
+			// Remove the pending rows before executing SQL. Never retry an
+			// ambiguous outcome implicitly, even if parsing/cache updates fail.
+			auto rows = std::move(pendingClients);
+			pendingClients.clear();
+			const auto count = rows.size();
+			bool stored = false;
+			{
+				try {
+					stored = batch ? history.CreateClientBatch(rows) : history.CreateRecord(rows.front());
+				} catch (...) {
+					// No automatic retry: a lost response can hide a committed insert.
+					stored = false;
+				}
+			}
+			if (!stored) {
+				poco_error(Logger(), fmt::format("Client history write unconfirmed: {} rows; not retried.", count));
+				return;
+			}
+			// Publish client cache mutations only after successful persistence;
+			// this closes the cache-refresh / DB-insert visibility race.
+			for (const auto &row : rows)
+				WifiClientCache()->AddSerialNumber(row.venue_id, row.station_id);
+		};
 
 		// find radios first to get associations.
 		try {
 			if (State->contains("unit")) {
-				auto unit = (*State)["unit"];
-				GetJSON("localtime", unit, DI_.lastState, (uint64_t)0);
-				GetJSON("uptime", unit, DI_.uptime, (uint64_t)0);
+				const auto &unit = (*State)["unit"];
+				GetJSON("localtime", unit, DI.lastState, (uint64_t)0);
+				GetJSON("uptime", unit, DI.uptime, (uint64_t)0);
 				if (unit.contains("memory")) {
-					auto memory = unit["memory"];
+					const auto &memory = unit["memory"];
 					uint64_t free_mem, total_mem;
 					GetJSON("free", memory, free_mem, (uint64_t)0);
 					GetJSON("total", memory, total_mem, (uint64_t)0);
 					if (total_mem) {
-						DI_.memory = ((double)(total_mem - free_mem) / (double)total_mem) * 100.0;
+						DI.memory = ((double)(total_mem - free_mem) / (double)total_mem) * 100.0;
 					} else {
-						DI_.memory = 0.0;
+						DI.memory = 0.0;
 					}
 				}
 			}
 
-			DTP.timestamp = DI_.lastState;
+			DTP.timestamp = DI.lastState;
 
 			std::map<uint, std::pair<uint, uint>> radio_map;
 			if (State->contains("radios") && (*State)["radios"].is_array()) {
-				auto radios = (*State)["radios"];
+				const auto &radios = (*State)["radios"];
 				uint radio_index = 0;
 				for (const auto &radio : radios) {
 					if (radio.contains("channel")) {
 						AnalyticsObjects::RadioTimePoint RTP;
 						GetJSON("channel", radio, RTP.channel, (uint64_t)2);
-						if (radio.contains("band") && radio["band"].is_array()) {
-							auto BandArray = radio["band"];
+						if (radio.contains("band") && radio["band"].is_array() && !radio["band"].empty()) {
+							const auto &BandArray = radio["band"];
 							RTP.band = BandToInt(BandArray[0]);
 							// std::cout << "BAND (radio): " << BandToInt(BandArray[0]) <<
 							// std::endl;
@@ -181,14 +223,14 @@ namespace OpenWifi {
 			}
 
 			//  now that we know the radio bands, look for associations
-			auto interfaces = (*State)["interfaces"];
-			DI_.associations_2g = DI_.associations_5g = DI_.associations_6g = 0;
+			const auto &interfaces = State->contains("interfaces") ? State->at("interfaces") : EmptyJson;
+			DI.associations_2g = DI.associations_5g = DI.associations_6g = 0;
 			for (const auto &interface : interfaces) {
 				std::string InterfaceName = fmt::format(
-					"{}: {}", DI_.serialNumber,
+					"{}: {}", DI.serialNumber,
 					interface.contains("name") ? to_string(interface["name"]) : "unknown");
 				if (interface.contains("counters")) {
-					auto counters = interface["counters"];
+					const auto &counters = interface["counters"];
 					GetJSON("collisions", counters, DTP.ap_data.collisions, (uint64_t)0);
 					GetJSON("multicast", counters, DTP.ap_data.multicast, (uint64_t)0);
 					GetJSON("rx_bytes", counters, DTP.ap_data.rx_bytes, (uint64_t)0);
@@ -204,7 +246,7 @@ namespace OpenWifi {
 				InterfaceClientEntryMap_t ICEM;
 				if (interface.contains("clients") && interface["clients"].is_array()) {
 					try {
-						auto Clients = interface["clients"];
+						const auto &Clients = interface["clients"];
 						for (const auto &client : Clients) {
 							if (client.contains("mac") && client["mac"].is_string()) {
 								InterfaceClientEntry E;
@@ -233,7 +275,7 @@ namespace OpenWifi {
 				}
 
 				if (interface.contains("ssids")) {
-					auto ssids = interface["ssids"];
+					const auto &ssids = interface["ssids"];
 					for (const auto &ssid : ssids) {
 						AnalyticsObjects::SSIDTimePoint SSIDTP;
 						uint radio_location = 0;
@@ -243,7 +285,7 @@ namespace OpenWifi {
 							std::string Band = ssid["band"];
 							SSIDTP.band = BandToInt(Band);
 							// std::cout << "BAND (ssid): " << SSIDTP.band << std::endl;
-							auto radio = ssid["radio"];
+							const auto &radio = ssid.contains("radio") ? ssid.at("radio") : EmptyJson;
 							if (radio.contains("$ref")) {
 								auto ref = radio["$ref"];
 								auto radio_parts = Poco::StringTokenizer(ref, "/");
@@ -256,7 +298,7 @@ namespace OpenWifi {
 								}
 							}
 						} else if (ssid.contains("radio")) {
-							auto radio = ssid["radio"];
+							const auto &radio = ssid["radio"];
 							if (radio.contains("$ref")) {
 								auto ref = radio["$ref"];
 								auto radio_parts = Poco::StringTokenizer(ref, "/");
@@ -274,16 +316,16 @@ namespace OpenWifi {
 						GetJSON("mode", ssid, SSIDTP.mode, std::string{""});
 						GetJSON("ssid", ssid, SSIDTP.ssid, std::string{""});
 						if (ssid.contains("associations") && ssid["associations"].is_array()) {
-							auto associations = ssid["associations"];
+							const auto &associations = ssid["associations"];
 							auto radio_it = radio_map.find(radio_location);
 							if (radio_it != radio_map.end()) {
 								auto the_radio = radio_it->second.first;
 								if (the_radio == 2)
-									DI_.associations_2g += associations.size();
+									DI.associations_2g += associations.size();
 								else if (the_radio == 5)
-									DI_.associations_5g += associations.size();
+									DI.associations_5g += associations.size();
 								else if (the_radio == 6)
-									DI_.associations_6g += associations.size();
+									DI.associations_6g += associations.size();
 							}
 							for (const auto &association : associations) {
 								AnalyticsObjects::UETimePoint TP;
@@ -367,13 +409,14 @@ namespace OpenWifi {
 								GetJSON("inactive", association, WFH.inactive, (uint64_t)0);
 								GetJSON("tx_retries", association, WFH.tx_retries, (uint64_t)0);
 
-								WifiClientCache()->AddSerialNumber(venue_id_, WFH.station_id);
 								WFH.venue_id = venue_id_;
-								StorageService()->WifiClientHistoryDB().CreateRecord(WFH);
+								pendingClients.emplace_back(std::move(WFH));
+								if (!batch || pendingClients.size() >= WifiClientHistoryDB::MaxClientBatchRows)
+									flushClients();
 
 								if (association.contains("tid_stats") &&
 									association["tid_stats"].is_array()) {
-									auto tid_stats = association["tid_stats"];
+									const auto &tid_stats = association["tid_stats"];
 									for (const auto &tid_stat : tid_stats) {
 										AnalyticsObjects::TIDstat_entry E;
 										GetJSON("rx_msdu", tid_stat, E.rx_msdu, (uint64_t)0);
@@ -387,7 +430,7 @@ namespace OpenWifi {
 								}
 
 								if (association.contains("tx_rate")) {
-									auto tx_rate = association["tx_rate"];
+									const auto &tx_rate = association["tx_rate"];
 									GetJSON("bitrate", tx_rate, TP.tx_rate.bitrate, (uint64_t)0);
 									GetJSON("mcs", tx_rate, TP.tx_rate.mcs, (uint64_t)0);
 									GetJSON("nss", tx_rate, TP.tx_rate.nss, (uint64_t)0);
@@ -397,7 +440,7 @@ namespace OpenWifi {
 								}
 
 								if (association.contains("rx_rate")) {
-									auto rx_rate = association["rx_rate"];
+									const auto &rx_rate = association["rx_rate"];
 									GetJSON("bitrate", rx_rate, TP.rx_rate.bitrate, (uint64_t)0);
 									GetJSON("mcs", rx_rate, TP.rx_rate.mcs, (uint64_t)0);
 									GetJSON("nss", rx_rate, TP.rx_rate.nss, (uint64_t)0);
@@ -412,9 +455,25 @@ namespace OpenWifi {
 					}
 				}
 			}
-			DTP.device_info = DI_;
+			DTP.device_info = DI;
 		} catch (...) {
-			poco_information(Logger(), fmt::format("{}: stats failed parsing.", DI_.serialNumber));
+			poco_information(Logger(), fmt::format("{}: stats failed parsing.", DI.serialNumber));
+		}
+		// Preserve the previously parsed client observations even if a later
+		// association is malformed. Do not defer writes across state messages.
+		flushClients();
+
+		// Preserve the existing historical client writes above. A late state must
+		// not resurrect live values or allocate another retained statistics base.
+		if (!LiveState_.AcceptsLiveTelemetry()) {
+			std::lock_guard G(InfoMutex_);
+			++DI_.states;
+			return;
+		}
+
+		{
+			std::lock_guard G(InfoMutex_);
+			DI_ = std::move(DI);
 		}
 
 		if (got_base) {
@@ -477,6 +536,7 @@ namespace OpenWifi {
 			}
 
 			for (auto &ssid : db_DTP.ssid_data) {
+				bool first_association = true;
 				for (auto &association : ssid.associations) {
 					AnalyticsObjects::UETimePoint ue_tp;
 					if (find_ue(association.station, tp_base_.ssid_data, ue_tp) &&
@@ -512,33 +572,34 @@ namespace OpenWifi {
 					ssid.tx_failed_pct.max =
 						std::max(ssid.tx_failed_pct.max, association.tx_failed_pct);
 					ssid.tx_failed_pct.min =
-						std::min(ssid.tx_failed_pct.min, association.tx_failed_pct);
+						first_association ? association.tx_failed_pct : std::min(ssid.tx_failed_pct.min, association.tx_failed_pct);
 
 					ssid.tx_retries_pct.max =
 						std::max(ssid.tx_retries_pct.max, association.tx_retries_pct);
 					ssid.tx_retries_pct.min =
-						std::min(ssid.tx_retries_pct.min, association.tx_retries_pct);
+						first_association ? association.tx_retries_pct : std::min(ssid.tx_retries_pct.min, association.tx_retries_pct);
 
 					ssid.tx_duration_pct.max =
 						std::max(ssid.tx_duration_pct.max, association.tx_duration_pct);
 					ssid.tx_duration_pct.min =
-						std::min(ssid.tx_duration_pct.min, association.tx_duration_pct);
+						first_association ? association.tx_duration_pct : std::min(ssid.tx_duration_pct.min, association.tx_duration_pct);
 
 					ssid.tx_bytes_bw.max = std::max(ssid.tx_bytes_bw.max, association.tx_bytes_bw);
-					ssid.tx_bytes_bw.min = std::min(ssid.tx_bytes_bw.min, association.tx_bytes_bw);
+					ssid.tx_bytes_bw.min = first_association ? association.tx_bytes_bw : std::min(ssid.tx_bytes_bw.min, association.tx_bytes_bw);
 
 					ssid.rx_bytes_bw.max = std::max(ssid.rx_bytes_bw.max, association.rx_bytes_bw);
-					ssid.rx_bytes_bw.min = std::min(ssid.rx_bytes_bw.min, association.rx_bytes_bw);
+					ssid.rx_bytes_bw.min = first_association ? association.rx_bytes_bw : std::min(ssid.rx_bytes_bw.min, association.rx_bytes_bw);
 
 					ssid.tx_packets_bw.max =
 						std::max(ssid.tx_packets_bw.max, association.tx_packets_bw);
 					ssid.tx_packets_bw.min =
-						std::min(ssid.tx_packets_bw.min, association.tx_packets_bw);
+						first_association ? association.tx_packets_bw : std::min(ssid.tx_packets_bw.min, association.tx_packets_bw);
 
 					ssid.rx_packets_bw.max =
 						std::max(ssid.rx_packets_bw.max, association.rx_packets_bw);
 					ssid.rx_packets_bw.min =
-						std::min(ssid.rx_packets_bw.min, association.rx_packets_bw);
+						first_association ? association.rx_packets_bw : std::min(ssid.rx_packets_bw.min, association.rx_packets_bw);
+					first_association = false;
 				}
 
 				ssid.tx_bytes_bw.avg =
@@ -563,23 +624,27 @@ namespace OpenWifi {
 				db_DTP.serialNumber = db_DTP.device_info.serialNumber;
 				StorageService()->TimePointsDB().CreateRecord(db_DTP);
 			}
-			tp_base_ = DTP;
+			tp_base_ = std::move(DTP);
 		} else {
-			tp_base_ = DTP;
+			tp_base_ = std::move(DTP);
 			got_base = true;
 		}
 	}
 
-	void AP::UpdateConnection(const std::shared_ptr<nlohmann::json> &Connection) {
+	void AP::UpdateConnection(const std::shared_ptr<const nlohmann::json> &Connection) {
+		std::lock_guard G(InfoMutex_);
 		DI_.pings++;
 		DI_.lastContact = Utils::Now();
 		try {
 			if (Connection->contains("ping")) {
+				if (!Connection->at("ping").is_object())
+					return;
+				LiveState_.MarkConnected();
 				got_connection = true;
 				poco_trace(Logger(), fmt::format("{}: ping message.", DI_.serialNumber));
 				DI_.connected = true;
 				DI_.lastPing = Utils::Now();
-				auto ping = (*Connection)["ping"];
+				const auto &ping = (*Connection)["ping"];
 				GetJSON("compatible", ping, DI_.deviceType, std::string{});
 				GetJSON("connectionIp", ping, DI_.connectionIp, std::string{});
 				GetJSON("locale", ping, DI_.locale, std::string{});
@@ -593,16 +658,19 @@ namespace OpenWifi {
 				}
 			} else if (Connection->contains("disconnection")) {
 				poco_trace(Logger(), fmt::format("{}: disconnection message.", DI_.serialNumber));
-				auto Disconnection = (*Connection)["disconnection"];
+				const auto &Disconnection = (*Connection)["disconnection"];
 				GetJSON("timestamp", Disconnection, DI_.lastDisconnection, (uint64_t)0);
 				got_base = got_health = got_connection = false;
-				DI_.connected = false;
+				LiveState_.MarkDisconnected(DI_, tp_base_);
 			} else if (Connection->contains("capabilities")) {
+				if (!Connection->at("capabilities").is_object())
+					return;
+				LiveState_.MarkConnected();
 				poco_trace(Logger(), fmt::format("{}: connection message.", DI_.serialNumber));
 				got_connection = true;
 				DI_.connected = true;
 				DI_.lastConnection = Utils::Now();
-				auto ConnectionData = (*Connection)["capabilities"];
+				const auto &ConnectionData = (*Connection)["capabilities"];
 				if (ConnectionData.contains("firmware")) {
 					auto NewFirmware = ConnectionData["firmware"];
 					if (NewFirmware != DI_.lastFirmware) {
@@ -619,7 +687,10 @@ namespace OpenWifi {
 		}
 	}
 
-	void AP::UpdateHealth(const std::shared_ptr<nlohmann::json> &Health) {
+	void AP::UpdateHealth(const std::shared_ptr<const nlohmann::json> &Health) {
+		std::lock_guard G(InfoMutex_);
+		if (!LiveState_.AcceptsLiveTelemetry())
+			return;
 		try {
 			got_health = true;
 			GetJSON("timestamp", *Health, DI_.lastHealth, (uint64_t)0);

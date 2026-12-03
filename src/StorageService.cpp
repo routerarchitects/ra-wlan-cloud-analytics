@@ -45,33 +45,56 @@ namespace OpenWifi {
 
 	void Storage::onTimer([[maybe_unused]] Poco::Timer &timer) {
 		BoardsDB::RecordVec BoardList;
-		uint64_t start = 0;
-		bool done = false;
+		std::string AfterId;
 		const uint64_t batch = 100;
+		const auto now = Utils::Now();
 		poco_information(Logger(), "Starting cleanup of TimePoint Database");
-		while (!done) {
-			if (!BoardsDB().GetRecords(start, batch, BoardList)) {
-				for (const auto &board : BoardList) {
-					for (const auto &venue : board.venueList) {
-						auto now = Utils::Now();
-						auto lower_bound = now - venue.retention;
-						poco_information(
-							Logger(),
-							fmt::format("Removing old records for board '{}'", board.info.name));
-						BoardsDB().DeleteRecords(fmt::format(" boardId='{}' and timestamp<{}",
-															 board.info.id, lower_bound));
-					}
+		while (Running_) {
+			if (!BoardsDB().GetRetentionPage(AfterId, batch, BoardList)) {
+				poco_error(Logger(), "Board retention query failed; retry at the next cleanup.");
+				return;
+			}
+			if (BoardList.empty())
+				break;
+			for (const auto &board : BoardList) {
+				if (!Running_)
+					return;
+				// A board currently monitors only its first venue. Zero/unset retention
+				// or a cutoff before the epoch must not delete history.
+				if (board.venueList.empty())
+					continue;
+				const auto retention = board.venueList.front().retention;
+				if (retention == 0 || retention >= now)
+					continue;
+				if (!TimePointsDB().DeleteRecords(fmt::format(" boardId='{}' and timestamp<{}",
+												 ORM::Escape(board.info.id), now - retention))) {
+					poco_error(Logger(), "Timepoint retention deletion failed; retry at the next cleanup.");
+					return;
 				}
 			}
-			done = (BoardList.size() < batch);
+			if (BoardList.size() < batch)
+				break;
+			const auto &LastId = BoardList.back().info.id;
+			if (LastId.empty() || LastId == AfterId) {
+				poco_error(Logger(), "Board retention pagination did not advance.");
+				return;
+			}
+			AfterId = LastId;
 		}
 
-		auto MaxDays = MicroServiceConfigGetInt("wificlient.age.limit", 14);
-		auto LowerDate = Utils::Now() - (MaxDays * 60 * 60 * 24);
-		poco_information(Logger(),
-						 fmt::format("Removing WiFi Clients history older than {} days.", MaxDays));
-		StorageService()->WifiClientHistoryDB().DeleteRecords(
-			fmt::format(" timestamp<{} ", LowerDate));
+		if (!Running_)
+			return;
+		const auto MaxDays = MicroServiceConfigGetInt("wificlient.age.limit", 14);
+		constexpr uint64_t SecondsPerDay = 24 * 60 * 60;
+		if (MaxDays > 0 && static_cast<uint64_t>(MaxDays) <= now / SecondsPerDay) {
+			const auto LowerDate = now - static_cast<uint64_t>(MaxDays) * SecondsPerDay;
+			poco_information(Logger(),
+				fmt::format("Removing WiFi Clients history older than {} days.", MaxDays));
+			if (!WifiClientHistoryDB().DeleteRecords(fmt::format(" timestamp<{} ", LowerDate))) {
+				poco_error(Logger(), "WiFi client retention deletion failed; retry at the next cleanup.");
+				return;
+			}
+		}
 		poco_information(Logger(), fmt::format("Done cleanup of databases. Next run in {} seconds.",
 											   PeriodicCleanup_));
 	}

@@ -132,12 +132,21 @@ namespace OpenWifi {
 		DeviceStatusReceiver()->Register(Devices, this);
 	}
 
-	void VenueWatcher::GetDevices(std::vector<AnalyticsObjects::DeviceInfo> &DIL) {
+	void VenueWatcher::GetDevices(std::vector<AnalyticsObjects::DeviceInfo> &DIL,
+								 uint64_t offset, uint64_t limit) {
 		std::lock_guard G(Mutex_);
-
-		DIL.reserve(APs_.size());
-		for (const auto &[serialNumber, DI] : APs_)
-			DIL.push_back(DI->Info());
+		if (offset >= APs_.size())
+			return;
+		auto count = APs_.size() - static_cast<std::size_t>(offset);
+		if (limit && limit < count)
+			count = static_cast<std::size_t>(limit);
+		DIL.reserve(DIL.size() + count);
+		auto it = APs_.begin();
+		// APs_ is ordered by numeric serial. Skip without copying AP snapshots.
+		for (uint64_t i = 0; i < offset; ++i)
+			++it;
+		for (std::size_t i = 0; i < count; ++i, ++it)
+			DIL.emplace_back(it->second->Info());
 	}
 
 } // namespace OpenWifi

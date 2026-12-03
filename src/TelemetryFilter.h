@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -28,11 +29,21 @@ namespace OpenWifi::TelemetryFilter {
 		return It != Notifiers.end() && !It->second.empty();
 	}
 
-	// Preserve health/connection's existing first matching watcher semantics.
+	// First match for ingress admission; dispatch must visit every matching watcher.
 	template <typename Registry>
 	auto FindDeviceWatcher(const Registry &Notifiers, uint64_t Serial) {
 		return std::find_if(Notifiers.begin(), Notifiers.end(), [Serial](const auto &Entry) {
 			return Entry.second.find(Serial) != Entry.second.end();
 		});
+	}
+
+	// Per worker: never log every rejected payload during a telemetry flood.
+	inline bool ShouldReportReceiverError() noexcept {
+		static thread_local std::chrono::steady_clock::time_point Next{};
+		const auto Now = std::chrono::steady_clock::now();
+		if (Now < Next)
+			return false;
+		Next = Now + std::chrono::minutes(1);
+		return true;
 	}
 } // namespace OpenWifi::TelemetryFilter

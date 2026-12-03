@@ -54,13 +54,20 @@ namespace OpenWifi {
 				std::lock_guard G(Mutex_);
 				const auto It = TelemetryFilter::FindDeviceWatcher(Notifiers_, *Serial);
 				if (Running_ && It != Notifiers_.end()) {
-					auto Payload = std::make_shared<nlohmann::json>(
+					auto Payload = std::make_shared<const nlohmann::json>(
 						std::move(msg[uCentralProtocol::PAYLOAD]));
-					It->first->PostConnection(*Serial, Payload);
+					// Keep the registry lock while using raw watcher pointers.
+					for (auto W = It; W != Notifiers_.end(); ++W) {
+						if (W->second.count(*Serial) != 0)
+							W->first->PostConnection(*Serial, Payload);
+					}
 				}
 			} catch (const Poco::Exception &E) {
-				Logger().log(E);
+				if (TelemetryFilter::ShouldReportReceiverError())
+					Logger().log(E);
 			} catch (...) {
+				if (TelemetryFilter::ShouldReportReceiverError())
+					poco_warning(Logger(), "Telemetry receiver processing failed; message discarded.");
 			}
 		}
 	}

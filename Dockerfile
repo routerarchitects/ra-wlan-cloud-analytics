@@ -5,11 +5,14 @@ ARG VALIJASON_VERSION=tip-v1
 
 FROM debian:$DEBIAN_VERSION AS build-base
 
-RUN printf '%s\n' \
-    'deb [check-valid-until=no] http://archive.debian.org/debian bullseye main' \
-    'deb [check-valid-until=no] http://archive.debian.org/debian-security bullseye-security main' \
-    > /etc/apt/sources.list && \
-    rm -rf /var/lib/apt/lists/*
+# Only Debian 11 needs the archived Bullseye repositories.
+RUN . /etc/os-release && if [ "$VERSION_ID" = "11" ]; then \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://archive.debian.org/debian bullseye main' \
+      'deb [check-valid-until=no] http://archive.debian.org/debian-security bullseye-security main' \
+      > /etc/apt/sources.list && \
+    rm -rf /var/lib/apt/lists/*; \
+    fi
 
 RUN apt-get update && apt-get install --no-install-recommends -y \
     make cmake g++ git \
@@ -90,11 +93,14 @@ RUN mkdir /openwifi
 RUN mkdir -p "$OWANALYTICS_ROOT" "$OWANALYTICS_CONFIG" && \
     chown "$OWANALYTICS_USER": "$OWANALYTICS_ROOT" "$OWANALYTICS_CONFIG"
 
-RUN printf '%s\n' \
-    'deb [check-valid-until=no] http://archive.debian.org/debian bullseye main' \
-    'deb [check-valid-until=no] http://archive.debian.org/debian-security bullseye-security main' \
-    > /etc/apt/sources.list && \
-    rm -rf /var/lib/apt/lists/*
+# Only Debian 11 needs the archived Bullseye repositories.
+RUN . /etc/os-release && if [ "$VERSION_ID" = "11" ]; then \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://archive.debian.org/debian bullseye main' \
+      'deb [check-valid-until=no] http://archive.debian.org/debian-security bullseye-security main' \
+      > /etc/apt/sources.list && \
+    rm -rf /var/lib/apt/lists/*; \
+    fi
 
 RUN apt-get update && apt-get install --no-install-recommends -y \
     librdkafka++1 gosu gettext ca-certificates bash jq curl wget \
