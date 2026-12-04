@@ -3,6 +3,7 @@
 //
 
 #include "APStats.h"
+#include "TimepointSampling.h"
 #include "StorageService.h"
 #include "WifiClientCache.h"
 #include "dict_ssid.h"
@@ -109,7 +110,7 @@ namespace OpenWifi {
 		return 2;
 	}
 
-	void AP::UpdateStats(const std::shared_ptr<const nlohmann::json> &State) {
+	void AP::UpdateStats(const std::shared_ptr<const nlohmann::json> &State, uint64_t interval) {
 		// Work on a local snapshot; never hold InfoMutex_ during DB writes.
 		auto DI = Info();
 		DI.states++;
@@ -263,7 +264,7 @@ namespace OpenWifi {
 									}
 								}
 								auto M = mac_filter(client["mac"]);
-								ICEM[M] = E;
+								ICEM[M] = std::move(E);
 							}
 						}
 					} catch (...) {
@@ -448,10 +449,10 @@ namespace OpenWifi {
 									GetJSON("ht", rx_rate, TP.rx_rate.ht, false);
 									GetJSON("sgi", rx_rate, TP.rx_rate.sgi, false);
 								}
-								SSIDTP.associations.push_back(TP);
+								SSIDTP.associations.push_back(std::move(TP));
 							}
 						}
-						DTP.ssid_data.push_back(SSIDTP);
+						DTP.ssid_data.push_back(std::move(SSIDTP));
 					}
 				}
 			}
@@ -476,26 +477,34 @@ namespace OpenWifi {
 			DI_ = std::move(DI);
 		}
 
-		if (got_base) {
-			// calculate new point based on base, save new point, move DTP into base...
+		// Client history and live device information above retain their per-state
+		// behaviour. The board interval controls historical timepoint sampling.
+		// Never persist a partial point after a parsing exception.
+		if (DTP.device_info.serialNumber.empty())
+			return;
+		const auto Sample = TimepointSampling::Next(got_base ? tp_base_.timestamp : 0,
+			DTP.timestamp, interval, got_connection && got_health,
+			tp_base_.device_info.uptime, DTP.device_info.uptime);
+		if (Sample == TimepointSampling::Action::Ignore)
+			return;
+		if (Sample == TimepointSampling::Action::Persist) {
+			// Keep the last sampled base across skipped reports so cumulative
+			// counter deltas and rates cover the actual sampling period.
 			AnalyticsObjects::DeviceTimePoint db_DTP = DTP;
+			const auto time_lapse = DTP.timestamp - tp_base_.timestamp;
 
-			auto time_lapse = DTP.timestamp - tp_base_.timestamp;
-			if (time_lapse == 0)
-				time_lapse = 1;
-
-			db_DTP.ap_data.tx_bytes_delta = db_DTP.ap_data.tx_bytes - tp_base_.ap_data.tx_bytes;
-			db_DTP.ap_data.rx_bytes_delta = db_DTP.ap_data.rx_bytes - tp_base_.ap_data.rx_bytes;
+			db_DTP.ap_data.tx_bytes_delta = TimepointSampling::CounterDelta(db_DTP.ap_data.tx_bytes, tp_base_.ap_data.tx_bytes);
+			db_DTP.ap_data.rx_bytes_delta = TimepointSampling::CounterDelta(db_DTP.ap_data.rx_bytes, tp_base_.ap_data.rx_bytes);
 			db_DTP.ap_data.tx_packets_delta =
-				db_DTP.ap_data.tx_packets - tp_base_.ap_data.tx_packets;
+				TimepointSampling::CounterDelta(db_DTP.ap_data.tx_packets, tp_base_.ap_data.tx_packets);
 			db_DTP.ap_data.rx_packets_delta =
-				db_DTP.ap_data.rx_packets - tp_base_.ap_data.rx_packets;
+				TimepointSampling::CounterDelta(db_DTP.ap_data.rx_packets, tp_base_.ap_data.rx_packets);
 			db_DTP.ap_data.tx_dropped_delta =
-				db_DTP.ap_data.tx_dropped - tp_base_.ap_data.tx_dropped;
+				TimepointSampling::CounterDelta(db_DTP.ap_data.tx_dropped, tp_base_.ap_data.tx_dropped);
 			db_DTP.ap_data.rx_dropped_delta =
-				db_DTP.ap_data.rx_dropped - tp_base_.ap_data.rx_dropped;
-			db_DTP.ap_data.tx_errors_delta = db_DTP.ap_data.tx_errors - tp_base_.ap_data.tx_errors;
-			db_DTP.ap_data.rx_errors_delta = db_DTP.ap_data.rx_errors - tp_base_.ap_data.rx_errors;
+				TimepointSampling::CounterDelta(db_DTP.ap_data.rx_dropped, tp_base_.ap_data.rx_dropped);
+			db_DTP.ap_data.tx_errors_delta = TimepointSampling::CounterDelta(db_DTP.ap_data.tx_errors, tp_base_.ap_data.tx_errors);
+			db_DTP.ap_data.rx_errors_delta = TimepointSampling::CounterDelta(db_DTP.ap_data.rx_errors, tp_base_.ap_data.rx_errors);
 
 			db_DTP.ap_data.tx_bytes_bw = safe_div(db_DTP.ap_data.tx_bytes_delta, time_lapse);
 			db_DTP.ap_data.rx_bytes_bw = safe_div(db_DTP.ap_data.rx_bytes_delta, time_lapse);
@@ -517,13 +526,13 @@ namespace OpenWifi {
 					if (radio.channel == base_radio.channel) {
 						found = true;
 						radio.active_pct =
-							safe_pct((radio.active_ms - base_radio.active_ms) / 1000, time_lapse);
+							safe_pct((TimepointSampling::CounterDelta(radio.active_ms, base_radio.active_ms)) / 1000, time_lapse);
 						radio.busy_pct =
-							safe_pct((radio.busy_ms - base_radio.busy_ms) / 1000, time_lapse);
+							safe_pct((TimepointSampling::CounterDelta(radio.busy_ms, base_radio.busy_ms)) / 1000, time_lapse);
 						radio.receive_pct =
-							safe_pct((radio.receive_ms - base_radio.receive_ms) / 1000, time_lapse);
+							safe_pct((TimepointSampling::CounterDelta(radio.receive_ms, base_radio.receive_ms)) / 1000, time_lapse);
 						radio.transmit_pct = safe_pct(
-							(radio.transmit_ms - base_radio.transmit_ms) / 1000, time_lapse);
+							(TimepointSampling::CounterDelta(radio.transmit_ms, base_radio.transmit_ms)) / 1000, time_lapse);
 					}
 				}
 
@@ -541,13 +550,13 @@ namespace OpenWifi {
 					AnalyticsObjects::UETimePoint ue_tp;
 					if (find_ue(association.station, tp_base_.ssid_data, ue_tp) &&
 						!new_connection(ue_tp, association)) {
-						association.tx_bytes_delta = association.tx_bytes - ue_tp.tx_bytes;
-						association.rx_bytes_delta = association.rx_bytes - ue_tp.rx_bytes;
-						association.tx_packets_delta = association.tx_packets - ue_tp.tx_packets;
-						association.rx_packets_delta = association.rx_packets - ue_tp.rx_packets;
-						association.tx_failed_delta = association.tx_failed - ue_tp.tx_failed;
-						association.tx_retries_delta = association.tx_retries - ue_tp.tx_retries;
-						association.tx_duration_delta = association.tx_duration - ue_tp.tx_duration;
+						association.tx_bytes_delta = TimepointSampling::CounterDelta(association.tx_bytes, ue_tp.tx_bytes);
+						association.rx_bytes_delta = TimepointSampling::CounterDelta(association.rx_bytes, ue_tp.rx_bytes);
+						association.tx_packets_delta = TimepointSampling::CounterDelta(association.tx_packets, ue_tp.tx_packets);
+						association.rx_packets_delta = TimepointSampling::CounterDelta(association.rx_packets, ue_tp.rx_packets);
+						association.tx_failed_delta = TimepointSampling::CounterDelta(association.tx_failed, ue_tp.tx_failed);
+						association.tx_retries_delta = TimepointSampling::CounterDelta(association.tx_retries, ue_tp.tx_retries);
+						association.tx_duration_delta = TimepointSampling::CounterDelta(association.tx_duration, ue_tp.tx_duration);
 					} else {
 						association.tx_bytes_delta = association.tx_bytes;
 						association.rx_bytes_delta = association.rx_bytes;
@@ -618,12 +627,10 @@ namespace OpenWifi {
 					Average(&AnalyticsObjects::UETimePoint::tx_duration_pct, ssid.associations);
 			}
 
-			if (got_connection && got_health) {
-				db_DTP.id = MicroServiceCreateUUID();
-				db_DTP.boardId = boardId_;
-				db_DTP.serialNumber = db_DTP.device_info.serialNumber;
-				StorageService()->TimePointsDB().CreateRecord(db_DTP);
-			}
+			db_DTP.id = MicroServiceCreateUUID();
+			db_DTP.boardId = boardId_;
+			db_DTP.serialNumber = db_DTP.device_info.serialNumber;
+			StorageService()->TimePointsDB().CreateRecord(db_DTP);
 			tp_base_ = std::move(DTP);
 		} else {
 			tp_base_ = std::move(DTP);

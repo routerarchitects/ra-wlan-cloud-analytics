@@ -162,7 +162,8 @@ namespace OpenWifi {
 												 const std::vector<uint64_t> &Devices) {
 		ExistingBoards_[B.info.id] = Devices;
 		Watchers_[B.info.id] =
-			std::make_shared<VenueWatcher>(B.info.id, B.venueList[0].id, Logger(), Devices);
+			std::make_shared<VenueWatcher>(B.info.id, B.venueList[0].id, Logger(), Devices,
+										   B.venueList[0].interval);
 		Watchers_[B.info.id]->Start();
 		poco_information(Logger(), fmt::format("Started board {} for venue {}", B.info.name,
 											   B.venueList[0].id));
@@ -189,6 +190,11 @@ namespace OpenWifi {
 				StopBoard(id);
 				return;
 			}
+			// Apply an interval-only edit even if device discovery is temporarily
+			// unavailable. A venue move still rebuilds the watcher on success.
+			const auto CurrentWatcher = Watchers_.find(id);
+			if (CurrentWatcher != Watchers_.end() && CurrentWatcher->second->Venue() == B.venueList[0].id)
+				CurrentWatcher->second->SetInterval(B.venueList[0].interval);
 			std::vector<uint64_t> Devices;
 			bool VenueExists = true;
 			if (GetDevicesForBoard(B, Devices, VenueExists)) {

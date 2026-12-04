@@ -82,7 +82,7 @@ namespace OpenWifi {
 								ap->UpdateConnection(MsgContent->Payload());
 								break;
 							case VenueMessage::state:
-								ap->UpdateStats(MsgContent->Payload());
+								ap->UpdateStats(MsgContent->Payload(), Interval_.load());
 								break;
 							case VenueMessage::health:
 								ap->UpdateHealth(MsgContent->Payload());

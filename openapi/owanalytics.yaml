@@ -76,6 +76,7 @@ components:
           type: integer
         interval:
           type: integer
+          description: Minimum interval in seconds between sampled historical timepoints per AP, based on telemetry event timestamps. Live device state and WiFi client history remain per-report. Positive for new or updated venue configurations; zero in legacy boards means unthrottled sampling.
         monitorSubVenues:
           type: boolean
 

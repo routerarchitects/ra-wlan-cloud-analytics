@@ -28,7 +28,7 @@ namespace OpenWifi {
 			DI_.serialNumber = Utils::IntToSerialNumber(mac);
 		}
 
-		void UpdateStats(const std::shared_ptr<const nlohmann::json> &State);
+		void UpdateStats(const std::shared_ptr<const nlohmann::json> &State, uint64_t interval);
 		void UpdateConnection(const std::shared_ptr<const nlohmann::json> &Connection);
 		void UpdateHealth(const std::shared_ptr<const nlohmann::json> &Health);
 

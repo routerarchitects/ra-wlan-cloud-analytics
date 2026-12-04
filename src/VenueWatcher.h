@@ -9,6 +9,7 @@
 #include "Poco/NotificationQueue.h"
 #include "RESTObjects/RESTAPI_AnalyticsObjects.h"
 #include "framework/SubSystemServer.h"
+#include <atomic>
 
 namespace OpenWifi {
 
@@ -32,8 +33,10 @@ namespace OpenWifi {
 	class VenueWatcher : public Poco::Runnable {
 	  public:
 		explicit VenueWatcher(const std::string &boardId, const std::string &venue_id,
-							  Poco::Logger &L, const std::vector<uint64_t> &SerialNumbers)
-			: boardId_(boardId), venue_id_(venue_id), Logger_(L), SerialNumbers_(SerialNumbers) {
+							  Poco::Logger &L, const std::vector<uint64_t> &SerialNumbers,
+							  uint64_t interval)
+			: boardId_(boardId), venue_id_(venue_id), Interval_(interval), Logger_(L),
+			  SerialNumbers_(SerialNumbers) {
 			std::sort(SerialNumbers_.begin(), SerialNumbers_.end());
 			auto last = std::unique(SerialNumbers_.begin(), SerialNumbers_.end());
 			SerialNumbers_.erase(last, SerialNumbers_.end());
@@ -74,6 +77,8 @@ namespace OpenWifi {
 		void GetBandwidth(uint64_t start, uint64_t end, uint64_t interval,
 						  AnalyticsObjects::BandwidthAnalysis &BW);
 		inline std::string Venue() const { return venue_id_; }
+		// The coordinator publishes changes without resetting AP state or registrations.
+		void SetInterval(uint64_t interval) noexcept { Interval_.store(interval); }
 
 	  private:
 		// Serialize lifecycle operations; receiver callbacks never take this lock.
@@ -81,6 +86,7 @@ namespace OpenWifi {
 		std::mutex Mutex_;
 		std::string boardId_;
 		std::string venue_id_;
+		std::atomic<uint64_t> Interval_;
 		Poco::NotificationQueue Queue_;
 		Poco::Logger &Logger_;
 		Poco::Thread Worker_;

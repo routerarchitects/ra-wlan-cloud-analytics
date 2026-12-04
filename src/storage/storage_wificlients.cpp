@@ -10,6 +10,7 @@
 #include "WifiClientBatchSQL.h"
 #include "framework/OpenWifiTypes.h"
 #include "framework/RESTAPI_utils.h"
+#include <utility>
 
 namespace OpenWifi {
 
@@ -83,8 +84,9 @@ namespace OpenWifi {
 			Select << St, Poco::Data::Keywords::into(RecordList);
 			Select.execute();
 
-			for (const auto &i : RecordList)
-				Macs.push_back(std::pair(i.get<0>(), i.get<1>()));
+			Macs.reserve(Macs.size() + RecordList.size());
+			for (auto &i : RecordList)
+				Macs.emplace_back(std::move(i.get<0>()), std::move(i.get<1>()));
 			return true;
 
 		} catch (const Poco::Exception &E) {
