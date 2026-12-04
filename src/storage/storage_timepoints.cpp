@@ -8,6 +8,8 @@
 #include "framework/RESTAPI_utils.h"
 #include "VenueCoordinator.h"
 
+#include <algorithm>
+
 template <>
 void ORM::DB<OpenWifi::TimePointDBRecordType, OpenWifi::AnalyticsObjects::DeviceTimePoint>::Convert(
 	const OpenWifi::TimePointDBRecordType &In, OpenWifi::AnalyticsObjects::DeviceTimePoint &Out);
@@ -48,47 +50,83 @@ namespace OpenWifi {
 
 	bool TimePointDB::GetStats(const std::string &id, AnalyticsObjects::DeviceTimePointStats &S) {
 		S.count = S.firstPoint = S.lastPoint = 0;
-		auto F = [&](const DB::RecordName &R) -> bool {
-			S.count++;
-			if (S.firstPoint == 0)
-				S.firstPoint = R.timestamp;
-			S.lastPoint = R.timestamp;
+		if (id.empty())
+			return false;
+		try {
+			Poco::Data::Session session = Pool_.get();
+			Poco::Data::Statement select(session);
+			std::string board = id;
+			const auto sql = "select count(*), coalesce(min(timestamp), 0), "
+							 "coalesce(max(timestamp), 0) from " + TableName_ + " where boardId=?";
+			select << ConvertParams(sql), Poco::Data::Keywords::use(board),
+				Poco::Data::Keywords::into(S.count), Poco::Data::Keywords::into(S.firstPoint),
+				Poco::Data::Keywords::into(S.lastPoint);
+			select.execute();
+			return select.rowsExtracted() == 1;
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
+		}
+		return false;
+	}
+
+	// Consume raw rows from the back so their text allocations are released
+	// after conversion, rather than retaining a complete second representation.
+	// Reverse the output once to preserve the original SQL result order.
+	static bool ConvertSelectedTimepoints(TimePointDB &db,
+										 std::vector<TimePointDBRecordType> &raw,
+										 std::vector<AnalyticsObjects::DeviceTimePoint> &records,
+										 const std::set<std::string> *serials = nullptr) {
+		try {
+			records.reserve(raw.size());
+			while (!raw.empty()) {
+				const auto &row = raw.back();
+				// Filter by the same serialNumber column used by Convert().
+				if (!serials || serials->count(row.get<7>()) != 0) {
+					records.emplace_back();
+					db.Convert(row, records.back());
+				}
+				raw.pop_back();
+			}
+			std::reverse(records.begin(), records.end());
 			return true;
-		};
-		Iterate(F, " boardId='" + id + "'");
-		return true;
+		} catch (const Poco::Exception &e) {
+			db.Logger().log(e);
+			records.clear();
+			return false;
+		}
 	}
 
 	bool TimePointDB::SelectRecords(const std::string &boardId, uint64_t FromDate,
 									uint64_t LastDate, uint64_t MaxRecords, bool LatestPerDevice,
 									std::vector<AnalyticsObjects::DeviceTimePoint> &Recs) {
 
+		Recs.clear();
+		if (boardId.empty())
+			return false;
+		if (MaxRecords == 0)
+			return true;
 		if (LatestPerDevice) {
-			std::vector<AnalyticsObjects::DeviceTimePoint> tmp;
-			if (!GetRecordsPerDevice(boardId, FromDate, LastDate, MaxRecords, tmp))
+			if (!GetRecordsPerDevice(boardId, FromDate, LastDate, MaxRecords, Recs))
 				return false;
 
-			std::sort(tmp.begin(), tmp.end(),
+			std::sort(Recs.begin(), Recs.end(),
 			[](auto const &a, auto const &b) {
 				return a.timestamp > b.timestamp;
 			});
 
-			Recs.swap(tmp);
 			return true;
 		} else {
-			std::string WhereClause;
-
-			if (FromDate && LastDate) {
-				WhereClause =
-					fmt::format(" boardId='{}' and (timestamp >= {} ) and ( timestamp <= {} ) ",
-						boardId, FromDate, LastDate);
-			} else if (FromDate) {
-				WhereClause = fmt::format(" boardId='{}' and (timestamp >= {}) ", boardId, FromDate);
-			} else if (LastDate) {
-				WhereClause = fmt::format(" boardId='{}' and (timestamp <= {}) ", boardId, LastDate);
-			}
-			GetRecords(0, MaxRecords, Recs, WhereClause, " order by timestamp, serialNumber ASC ");
-			return true;
+			std::string WhereClause = fmt::format(" boardId='{}' ", ORM::Escape(boardId));
+			if (FromDate)
+				WhereClause += fmt::format(" and timestamp >= {}", FromDate);
+			if (LastDate)
+				WhereClause += fmt::format(" and timestamp <= {}", LastDate);
+			const auto sql = "select " + SelectFields() + " from " + TableName_ + " where " +
+				WhereClause + " order by timestamp, serialNumber ASC " + ComputeRange(0, MaxRecords);
+			std::vector<TimePointDBRecordType> rawRecords;
+			if (!Join(sql, rawRecords))
+				return false;
+			return ConvertSelectedTimepoints(*this, rawRecords, Recs);
 		}
 	}
 
@@ -98,19 +136,15 @@ namespace OpenWifi {
 
 	bool TimePointDB::DeleteTimeLine(const std::string &boardId, uint64_t FromDate,
 									 uint64_t LastDate) {
-		std::string WhereClause;
-
-		if (FromDate && LastDate) {
-			WhereClause =
-				fmt::format(" boardId='{}' and (timestamp >= {} ) and ( timestamp <= {} ) ",
-							boardId, FromDate, LastDate);
-		} else if (FromDate) {
-			WhereClause = fmt::format(" boardId='{}' and (timestamp >= {}) ", boardId, FromDate);
-		} else if (LastDate) {
-			WhereClause = fmt::format(" boardId='{}' and (timestamp <= {}) ", boardId, LastDate);
-		}
-		DeleteRecords(WhereClause);
-		return true;
+		if (boardId.empty() || (!FromDate && !LastDate) ||
+			(FromDate && LastDate && FromDate > LastDate))
+			return false;
+		std::string WhereClause = fmt::format(" boardId='{}' ", ORM::Escape(boardId));
+		if (FromDate)
+			WhereClause += fmt::format(" and timestamp >= {}", FromDate);
+		if (LastDate)
+			WhereClause += fmt::format(" and timestamp <= {}", LastDate);
+		return DeleteRecords(WhereClause);
 	}
 
 	bool TimePointDB::GetRecordsPerDevice(const std::string &boardId, uint64_t FromDate, uint64_t LastDate,
@@ -158,17 +192,7 @@ namespace OpenWifi {
 			return true;
 		}
 
-		Recs.reserve(rawRecords.size());
-		for (const auto &row : rawRecords) {
-			AnalyticsObjects::DeviceTimePoint point;
-			Convert(row, point);
-			
-			if (currentSerials.count(point.serialNumber) != 0) {
-				Recs.emplace_back(std::move(point));
-			}
-		}
-
-		return true;
+		return ConvertSelectedTimepoints(*this, rawRecords, Recs, &currentSerials);
 	}
 
 	std::set<std::string> TimePointDB::GetCurrentDeviceFromBoard(const std::string &boardId) {

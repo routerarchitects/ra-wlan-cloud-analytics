@@ -5,25 +5,18 @@
 #include "RESTAPI_board_list_handler.h"
 #include "RESTAPI/RESTAPI_analytics_db_helpers.h"
 #include "StorageService.h"
+#include "BoardVenuePolicy.h"
 
 namespace OpenWifi {
 	void RESTAPI_board_list_handler::DoGet() {
 		auto forVenue = GetParameter("forVenue", "");
 
 		if (!forVenue.empty()) {
+			if (!BoardVenuePolicy::NormalizeUUID(forVenue))
+				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 			std::vector<AnalyticsObjects::BoardInfo> Boards;
-			auto F = [&](const AnalyticsObjects::BoardInfo &B) -> bool {
-				if (!B.venueList.empty()) {
-					for (const auto &venue : B.venueList) {
-						if (venue.id == forVenue) {
-							Boards.emplace_back(B);
-							break;
-						}
-					}
-				}
-				return true;
-			};
-			DB_.Iterate(F);
+			if (!BoardVenuePolicy::FindBoards(DB_, forVenue, false, Boards))
+				return InternalError(RESTAPI::Errors::InternalError);
 			return ReturnObject("boards", Boards);
 		}
 

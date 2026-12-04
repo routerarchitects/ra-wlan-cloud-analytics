@@ -15,6 +15,8 @@ namespace OpenWifi {
 	class BoardsDB : public ORM::DB<BoardDBRecordType, AnalyticsObjects::BoardInfo> {
 	  public:
 		BoardsDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L);
+		// Success includes an empty result; unlike generic GetRecords, errors are distinct.
+		bool GetRetentionPage(const std::string &AfterId, uint64_t Limit, RecordVec &Records);
 		virtual ~BoardsDB(){};
 
 	  private:
