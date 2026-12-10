@@ -64,6 +64,9 @@ openwifi.kafka.ssl.certificate.location = ${KAFKA_SSL_CERTIFICATE_LOCATION}
 openwifi.kafka.ssl.key.location = ${KAFKA_SSL_KEY_LOCATION}
 openwifi.kafka.ssl.key.password = ${KAFKA_SSL_KEY_PASSWORD}
 
+# Maximum historical timepoints per request (default request size: 1000).
+openwifi.restapi.timepoints.maxrecords = 1000
+
 #
 # This section select which form of persistence you need
 # Only one selected at a time. If you select multiple, this service will die if a horrible

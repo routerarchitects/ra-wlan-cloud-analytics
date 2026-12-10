@@ -7,8 +7,10 @@
 //
 
 #include "storage_wificlients.h"
+#include "WifiClientBatchSQL.h"
 #include "framework/OpenWifiTypes.h"
 #include "framework/RESTAPI_utils.h"
+#include <utility>
 
 namespace OpenWifi {
 
@@ -82,8 +84,9 @@ namespace OpenWifi {
 			Select << St, Poco::Data::Keywords::into(RecordList);
 			Select.execute();
 
-			for (const auto &i : RecordList)
-				Macs.push_back(std::pair(i.get<0>(), i.get<1>()));
+			Macs.reserve(Macs.size() + RecordList.size());
+			for (auto &i : RecordList)
+				Macs.emplace_back(std::move(i.get<0>()), std::move(i.get<1>()));
 			return true;
 
 		} catch (const Poco::Exception &E) {
@@ -181,3 +184,27 @@ void ORM::DB<OpenWifi::WifiClientHistoryDBRecordType,
 	Out.set<35>(In.tx_retries);
 	Out.set<36>(In.venue_id);
 }
+
+namespace OpenWifi {
+	bool WifiClientHistoryDB::CreateClientBatch(
+		const std::vector<AnalyticsObjects::WifiClientHistory> &rows) {
+		if (rows.empty()) return true;
+		if (!SupportsClientBatch() || rows.size() > MaxClientBatchRows) return false;
+		try {
+			// The existing ORM Convert() defines field order and types. Keep
+			// bindings alive until execute returns. One SQL INSERT is atomic
+			// in PostgreSQL; it avoids a session acquisition and commit per row.
+			std::vector<WifiClientHistoryDBRecordType> tuples(rows.size());
+			for (std::size_t i = 0; i < rows.size(); ++i) Convert(rows[i], tuples[i]);
+			Poco::Data::Session session = Pool_.get();
+			Poco::Data::Statement insert(session);
+			insert << ConvertParams(WifiClientBatchSQL::Build(TableName_, SelectFields(), SelectList(), rows.size()));
+			for (auto &tuple : tuples) insert.addBind(Poco::Data::Keywords::use(tuple));
+			insert.execute();
+			return true;
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
+		}
+		return false;
+	}
+} // namespace OpenWifi

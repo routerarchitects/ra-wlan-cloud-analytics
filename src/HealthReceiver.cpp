@@ -3,6 +3,9 @@
 //
 
 #include "HealthReceiver.h"
+#include "TelemetryFilter.h"
+
+#include <utility>
 #include "VenueWatcher.h"
 #include "fmt/core.h"
 #include "framework/KafkaManager.h"
@@ -24,60 +27,77 @@ namespace OpenWifi {
 		KafkaManager()->UnregisterTopicWatcher(KafkaTopics::HEALTHCHECK, HealthWatcherId_);
 		Queue_.wakeUpAll();
 		Worker_.join();
+		Queue_.clear();
 	}
 
 	void HealthReceiver::run() {
 		Utils::SetThreadName("dev-health");
-		Poco::AutoPtr<Poco::Notification> Note(Queue_.waitDequeueNotification());
-		while (Note && Running_) {
+		while (Running_) {
+			Poco::AutoPtr<Poco::Notification> Note(Queue_.waitDequeueNotification(1000));
+			if (!Note || !Running_)
+				continue;
 			auto Msg = dynamic_cast<HealthMessage *>(Note.get());
-			if (Msg != nullptr) {
-				try {
-					nlohmann::json msg = nlohmann::json::parse(Msg->Payload());
-					if (msg.contains(uCentralProtocol::PAYLOAD)) {
-						auto payload = msg[uCentralProtocol::PAYLOAD];
-
-						uint64_t SerialNumber = Utils::SerialNumberToInt(Msg->Key());
-						std::lock_guard G(Mutex_);
-
-						for (const auto &[venue, devices] : Notifiers_) {
-							if (devices.find(SerialNumber) != cend(devices)) {
-								auto health_data = std::make_shared<nlohmann::json>(payload);
-								venue->PostHealth(SerialNumber, health_data);
-								break;
-							}
-						}
-					}
-				} catch (const Poco::Exception &E) {
-					Logger().log(E);
-				} catch (...) {
+			if (Msg == nullptr)
+				continue;
+			try {
+				const auto Serial = TelemetryFilter::ParseSerial(Msg->Key());
+				if (!Serial)
+					continue;
+				{
+					std::lock_guard G(Mutex_);
+					if (TelemetryFilter::FindDeviceWatcher(Notifiers_, *Serial) == Notifiers_.end())
+						continue;
 				}
-			} else {
+				auto msg = nlohmann::json::parse(Msg->Payload());
+				if (!msg.contains(uCentralProtocol::PAYLOAD))
+					continue;
+				std::lock_guard G(Mutex_);
+				const auto It = TelemetryFilter::FindDeviceWatcher(Notifiers_, *Serial);
+				if (Running_ && It != Notifiers_.end()) {
+					auto Payload = std::make_shared<const nlohmann::json>(
+						std::move(msg[uCentralProtocol::PAYLOAD]));
+					// Keep the registry lock while using raw watcher pointers.
+					for (auto W = It; W != Notifiers_.end(); ++W) {
+						if (W->second.count(*Serial) != 0)
+							W->first->PostHealth(*Serial, Payload);
+					}
+				}
+			} catch (const Poco::Exception &E) {
+				if (TelemetryFilter::ShouldReportReceiverError())
+					Logger().log(E);
+			} catch (...) {
+				if (TelemetryFilter::ShouldReportReceiverError())
+					poco_warning(Logger(), "Telemetry receiver processing failed; message discarded.");
 			}
-			Note = Queue_.waitDequeueNotification();
 		}
 	}
 
 	void HealthReceiver::Register(const std::vector<uint64_t> &SerialNumber, VenueWatcher *VW) {
 		std::lock_guard G(Mutex_);
 
-		std::set<uint64_t> NewSerialNumbers;
-		std::copy(SerialNumber.begin(), SerialNumber.end(),
-				  std::inserter(NewSerialNumbers, NewSerialNumbers.begin()));
-		auto it = Notifiers_.find(VW);
-		if (it == end(Notifiers_))
-			Notifiers_[VW] = NewSerialNumbers;
-		else
-			it->second = NewSerialNumbers;
+		if (SerialNumber.empty()) {
+			Notifiers_.erase(VW);
+			if (Notifiers_.empty())
+				Queue_.clear();
+		} else {
+			Notifiers_[VW] = std::set<uint64_t>(SerialNumber.begin(), SerialNumber.end());
+		}
 	}
 
 	void HealthReceiver::DeRegister(VenueWatcher *VW) {
 		std::lock_guard G(Mutex_);
 		Notifiers_.erase(VW);
+		if (Notifiers_.empty())
+			Queue_.clear();
 	}
 
 	void HealthReceiver::HealthReceived(const std::string &Key, const std::string &Payload) {
 		std::lock_guard G(Mutex_);
+		if (!Running_ || Notifiers_.empty())
+			return;
+		const auto Serial = TelemetryFilter::ParseSerial(Key);
+		if (!Serial || TelemetryFilter::FindDeviceWatcher(Notifiers_, *Serial) == Notifiers_.end())
+			return;
 		poco_trace(Logger(), fmt::format("Device({}): Health message.", Key));
 		Queue_.enqueueNotification(new HealthMessage(Key, Payload));
 	}

@@ -53,6 +53,9 @@ namespace OpenWifi {
 		WifiClientHistoryDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L);
 		virtual ~WifiClientHistoryDB(){};
 		bool GetClientMacs(std::vector<std::pair<std::string, std::string>> &Macs);
+		static constexpr std::size_t MaxClientBatchRows = 64;
+		bool SupportsClientBatch() const noexcept { return Type_ == OpenWifi::DBType::pgsql; }
+		bool CreateClientBatch(const std::vector<AnalyticsObjects::WifiClientHistory> &rows);
 
 	  private:
 		bool Upgrade(uint32_t from, uint32_t &to) override;

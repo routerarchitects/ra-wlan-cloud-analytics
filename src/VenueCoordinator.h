@@ -28,7 +28,8 @@ namespace OpenWifi {
 
 		bool GetDevicesForBoard(const AnalyticsObjects::BoardInfo &B,
 								std::vector<uint64_t> &Devices, bool &VenueExists);
-		void GetDevices(std::string &id, AnalyticsObjects::DeviceInfoList &DIL);
+		void GetDevices(std::string &id, AnalyticsObjects::DeviceInfoList &DIL,
+						uint64_t offset = 0, uint64_t limit = 0);
 		void GetBoardList();
 		bool Watching(const std::string &id);
 		void RetireBoard(const AnalyticsObjects::BoardInfo &B);
@@ -49,6 +50,9 @@ namespace OpenWifi {
 			: SubSystemServer("VenueCoordinator", "VENUE-COORD", "venue.coordinator") {}
 
 		bool StartBoard(const AnalyticsObjects::BoardInfo &B);
+		// Caller holds Mutex_; use the already discovered membership.
+		bool StartBoardWithDevices(const AnalyticsObjects::BoardInfo &B,
+								   const std::vector<uint64_t> &Devices);
 	};
 	inline auto VenueCoordinator() { return VenueCoordinator::instance(); }
 

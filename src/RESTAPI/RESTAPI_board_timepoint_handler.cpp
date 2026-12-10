@@ -4,24 +4,31 @@
 
 #include "RESTAPI_board_timepoint_handler.h"
 #include "StorageService.h"
+#include "TimepointGrouping.h"
+#include "TimepointResponse.h"
+#include "TimepointRequestLimit.h"
+#include "framework/MicroServiceFuncs.h"
 
 #include <algorithm>
+#include <charconv>
+#include <exception>
+#include <limits>
 
 namespace OpenWifi {
-	typedef std::vector<std::pair<std::uint64_t, std::uint64_t>> bucket_timespans;
-	typedef std::vector<std::vector<AnalyticsObjects::DeviceTimePoint>> split_points;
+	using split_points = TimepointGrouping::Groups<AnalyticsObjects::DeviceTimePoint>;
 
 	template <typename X, typename M>
 	void AverageAPData(X T, const std::vector<M> &Values, AnalyticsObjects::AveragePoint &P) {
 		if (Values.empty())
 			return;
 		double sum = 0.0;
+		P.min = P.max = Values.front()->ap_data.*T;
 		for (const auto &v : Values) {
-			sum += (v.ap_data.*T);
-			if ((v.ap_data.*T) != 0) {
-				P.min = std::min(P.min, (v.ap_data.*T));
-			}
-			P.max = std::min(P.max, (v.ap_data.*T));
+			const double sample = v->ap_data.*T;
+			sum += sample;
+			// Zero is a real sample, as it is in the average.
+			P.min = std::min(P.min, sample);
+			P.max = std::max(P.max, sample);
 		}
 		P.avg = sum / (double)Values.size();
 	}
@@ -33,13 +40,14 @@ namespace OpenWifi {
 		double sum = 0.0;
 		uint32_t num_values = 0;
 		for (const auto &value : Values) {
-			for (const auto &radio : value.radio_data) {
-				num_values++;
-				sum += (radio.*T);
-				if ((radio.*T) != 0) {
-					P.min = std::min((double)P.min, (double)(radio.*T));
-				}
-				P.max = std::max((double)P.max, (double)(radio.*T));
+			for (const auto &radio : value->radio_data) {
+				const double sample = radio.*T;
+				if (num_values == 0)
+					P.min = P.max = sample;
+				++num_values;
+				sum += sample;
+				P.min = std::min(P.min, sample);
+				P.max = std::max(P.max, sample);
 			}
 		}
 		if (num_values)
@@ -49,86 +57,7 @@ namespace OpenWifi {
 	}
 
 	static void NewSort(const AnalyticsObjects::DeviceTimePointList &l, split_points &sp) {
-
-		struct {
-			bool operator()(const AnalyticsObjects::DeviceTimePoint &lhs,
-							const AnalyticsObjects::DeviceTimePoint &rhs) const {
-				if (lhs.device_info.serialNumber < rhs.device_info.serialNumber)
-					return true;
-				if (lhs.device_info.serialNumber > rhs.device_info.serialNumber)
-					return false;
-				return lhs.timestamp < rhs.timestamp;
-			}
-		} sort_serial_ts;
-
-		// attempt at finding an interval
-		AnalyticsObjects::DeviceTimePointList tmp{l};
-		std::sort(tmp.points.begin(), tmp.points.end(), sort_serial_ts);
-
-		std::string cur_ser;
-		std::uint64_t cur_int = 0, start_val, last_val = 0, first_val = 0;
-		for (const auto &point : tmp.points) {
-			if (cur_ser.empty()) {
-				start_val = point.timestamp;
-				cur_ser = point.serialNumber;
-				first_val = point.timestamp;
-				continue;
-			}
-
-			if (cur_ser == point.serialNumber) {
-				auto this_int = point.timestamp - start_val;
-				if (cur_int) {
-					if (this_int < cur_int) {
-						cur_int = this_int;
-					}
-				} else {
-					cur_int = this_int;
-				}
-				start_val = point.timestamp;
-			} else {
-				cur_ser = point.serialNumber;
-				start_val = point.timestamp;
-			}
-			last_val = point.timestamp;
-		}
-
-		// std::cout << "Intervals: " << cur_int << std::endl;
-
-		std::vector<std::pair<std::uint64_t, std::uint64_t>> time_slots; //  timeslot 0 has <t1,t2>
-		std::vector<std::set<std::string>> serial_numbers; //  serial number already in a timeslot.
-
-		std::uint64_t cur_first = first_val, cur_end = 0;
-		sp.clear();
-
-		if (cur_int == 0) {
-			sp.clear();
-			sp.emplace_back(tmp.points.begin(), tmp.points.end());
-			return;
-		}
-
-		while (cur_end < last_val) {
-			std::pair<std::uint64_t, std::uint64_t> e;
-			e.first = cur_first;
-			e.second = e.first + cur_int - 1;
-			cur_first = e.second + 1;
-			cur_end = e.second;
-			time_slots.emplace_back(e);
-			std::set<std::string> q;
-			serial_numbers.emplace_back(q);
-			std::vector<AnalyticsObjects::DeviceTimePoint> qq;
-			sp.emplace_back(qq);
-		}
-
-		for (const auto &point : tmp.points) {
-			std::uint64_t slot_index = 0;
-			for (const auto &slot : time_slots) {
-				if (point.timestamp >= slot.first && point.timestamp <= slot.second) {
-					serial_numbers[slot_index].insert(point.serialNumber);
-					sp[slot_index].emplace_back(point);
-				}
-				slot_index++;
-			}
-		}
+		sp = TimepointGrouping::Build(l.points);
 	}
 
 	void RESTAPI_board_timepoint_handler::DoGet() {
@@ -144,11 +73,18 @@ namespace OpenWifi {
 
 		auto fromDate = GetParameter("fromDate", 0);
 		auto endDate = GetParameter("endDate", 0);
-		std::uint64_t maxRecords;
-		if (Request->has("limit"))
-			maxRecords = QB_.Limit;
-		else
-			maxRecords = GetParameter("maxRecords", 1000);
+		const auto maximum = TimepointRequestLimit::ParseMaximum(
+			MicroServiceConfigGetString("openwifi.restapi.timepoints.maxrecords", "1000"));
+		if (!maximum) {
+			poco_error(Logger(), "Invalid openwifi.restapi.timepoints.maxrecords; expected an integer >= 1000.");
+			return InternalError(RESTAPI::Errors::InternalError);
+		}
+		// Read the actual URI query parameters, not HTTP headers or QB_ defaults.
+		const auto requested = TimepointRequestLimit::Resolve(Parameters_, *maximum);
+		if (!requested)
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters,
+				fmt::format("Specify at most one of maxRecords or limit, between 1 and {}", *maximum));
+		const auto maxRecords = *requested;
 
 		auto statsOnly = GetBoolParameter("statsOnly");
 		auto pointsOnly = GetBoolParameter("pointsOnly");
@@ -157,48 +93,32 @@ namespace OpenWifi {
 		if (statsOnly) {
 			AnalyticsObjects::DeviceTimePointStats DTPS;
 			Poco::JSON::Object Answer;
-			DB_.GetStats(id, DTPS);
+			if (!DB_.GetStats(id, DTPS))
+				return InternalError(RESTAPI::Errors::InternalError);
 			DTPS.to_json(Answer);
 			return ReturnObject(Answer);
 		}
 
 		AnalyticsObjects::DeviceTimePointList Points;
 		auto LatestPerDevice = GetBoolParameter("LatestPerDevice", false);
-		StorageService()->TimePointsDB().SelectRecords(id, fromDate, endDate, maxRecords, LatestPerDevice,
-													   Points.points);
-		std::cout << "1 MaxRecords=" << maxRecords << " retrieved=" << Points.points.size()
-				  << std::endl;
-
+		if (!StorageService()->TimePointsDB().SelectRecords(id, fromDate, endDate, maxRecords,
+																	 LatestPerDevice, Points.points))
+			return InternalError(RESTAPI::Errors::InternalError);
 		split_points sp;
-
 		NewSort(Points, sp);
-		std::cout << __LINE__ << std::endl;
 
-		Poco::JSON::Object Answer;
-		if (!pointsStatsOnly) {
-			Poco::JSON::Array Points_OuterArray;
-			for (const auto &point_list : sp) {
-				Poco::JSON::Array Points_InnerArray;
-				for (const auto &point : point_list) {
-					Poco::JSON::Object O;
-					point.to_json(O);
-					Points_InnerArray.add(O);
-				}
-				Points_OuterArray.add(Points_InnerArray);
-			}
-			Answer.set("points", Points_OuterArray);
-		}
-
+		// Keep only the compact calculated statistics, not another JSON tree.
+		std::vector<AnalyticsObjects::DeviceTimePointAnalysis> stats;
 		//  calculate the stats for each time slot
 		if (!pointsOnly) {
-			Poco::JSON::Array Stats_Array;
+			stats.reserve(sp.size());
 			for (const auto &point_list : sp) {
 				AnalyticsObjects::DeviceTimePointAnalysis DTPA;
 
 				if (point_list.empty())
 					continue;
 
-				DTPA.timestamp = point_list[0].timestamp;
+				DTPA.timestamp = point_list.front()->timestamp;
 				AverageAPData(&AnalyticsObjects::APTimePoint::tx_bytes_bw, point_list,
 							  DTPA.tx_bytes_bw);
 				AverageAPData(&AnalyticsObjects::APTimePoint::rx_bytes_bw, point_list,
@@ -230,14 +150,63 @@ namespace OpenWifi {
 				AverageRadioData(&AnalyticsObjects::RadioTimePoint::transmit_pct, point_list,
 								 DTPA.transmit_pct);
 
-				Poco::JSON::Object Stats_point;
-				DTPA.to_json(Stats_point);
-				Stats_Array.add(Stats_point);
+				stats.emplace_back(std::move(DTPA));
 			}
-			Answer.set("stats", Stats_Array);
 		}
 
-		return ReturnObject(Answer);
+		bool pointsReleased = false;
+		const auto releasePoints = [&] {
+			if (pointsReleased)
+				return;
+			// Drop the non-owning index before releasing its backing records.
+			split_points{}.swap(sp);
+			std::vector<AnalyticsObjects::DeviceTimePoint>{}.swap(Points.points);
+			pointsReleased = true;
+		};
+		if (pointsStatsOnly)
+			releasePoints();
+
+		const auto serialize = [](std::ostream &out, const auto &value) {
+			Poco::JSON::Object object;
+			value.to_json(object);
+			object.stringify(out);
+		};
+		const auto write = [&](std::ostream &out) {
+			TimepointResponse::Write(out, sp, stats, !pointsStatsOnly, !pointsOnly,
+									 serialize, releasePoints);
+		};
+
+		// Match ReturnObject's headers and gzip negotiation, without constructing
+		// a response-wide DOM or a response-wide serialized string.
+		try {
+			PrepareResponse();
+			const auto encoding = Request->find("Accept-Encoding");
+			const bool gzip = encoding != Request->end() &&
+				(encoding->second.find("gzip") != std::string::npos ||
+				 encoding->second.find("compress") != std::string::npos);
+			if (gzip)
+				Response->set("Content-Encoding", "gzip");
+			std::ostream &out = Response->send();
+			if (gzip) {
+				Poco::DeflatingOutputStream deflater(out, Poco::DeflatingStreamBuf::STREAM_GZIP);
+				write(deflater);
+				deflater.close();
+				TimepointResponse::CheckOutput(deflater);
+			} else {
+				write(out);
+			}
+			out.flush();
+			TimepointResponse::CheckOutput(out);
+		} catch (const std::exception &e) {
+			poco_error(Logger(), fmt::format("Timepoint response failed tid={}: {}", TransactionId_, e.what()));
+			if (!Response->sent()) {
+				Response->erase("Content-Encoding");
+				return InternalError(RESTAPI::Errors::InternalError);
+			}
+			// HTTP status is already committed. Never append an error object to
+			// partial JSON or attempt another response. Close this connection.
+			Response->setKeepAlive(false);
+		}
 	}
 
 	void RESTAPI_board_timepoint_handler::DoDelete() {
@@ -251,10 +220,29 @@ namespace OpenWifi {
 			return NotFound();
 		}
 
-		auto fromDate = GetParameter("fromDate", 0);
-		auto endDate = GetParameter("endDate", 0);
+		// Reject missing, malformed, duplicate or reversed bounds instead of
+		// treating them as an omitted date and deleting more data than requested.
+		uint64_t fromDate = 0, endDate = 0;
+		bool seenFrom = false, seenEnd = false;
+		for (const auto &[Name, Value] : Parameters_) {
+			if (Name != "fromDate" && Name != "endDate")
+				continue;
+			auto &Date = Name == "fromDate" ? fromDate : endDate;
+			auto &Seen = Name == "fromDate" ? seenFrom : seenEnd;
+			if (Seen || Value.empty())
+				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+			Seen = true;
+			const auto *End = Value.data() + Value.size();
+			const auto Result = std::from_chars(Value.data(), End, Date);
+			if (Result.ec != std::errc{} || Result.ptr != End ||
+				Date > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+		}
+		if ((!fromDate && !endDate) || (fromDate && endDate && fromDate > endDate))
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 
-		StorageService()->TimePointsDB().DeleteTimeLine(id, fromDate, endDate);
+		if (!StorageService()->TimePointsDB().DeleteTimeLine(id, fromDate, endDate))
+			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		return OK();
 	}
 
