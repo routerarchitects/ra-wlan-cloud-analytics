@@ -10,10 +10,6 @@
 
 namespace OpenWifi {
 	namespace {
-		// Serialize board API check-and-write operations in this process. A DB
-		// unique constraint is still required for multi-process safety.
-		std::mutex BoardMutationMutex;
-
 		bool ParseSingleVenue(const Poco::JSON::Object::Ptr &Raw,
 							  AnalyticsObjects::BoardInfo &Board) {
 			try {
@@ -41,6 +37,14 @@ namespace OpenWifi {
 		Error.set("ErrorDescription", Reason);
 		Poco::JSON::Stringifier::stringify(Error, Response->send());
 	}
+	void RESTAPI_board_handler::BoardVenueChangeRejected() {
+		PrepareResponse(Poco::Net::HTTPResponse::HTTP_BAD_REQUEST);
+		Poco::JSON::Object Error;
+		Error.set("ErrorCode", 400);
+		Error.set("ErrorDescription", "The venue associated with an analytics board cannot be changed.");
+		Poco::JSON::Stringifier::stringify(Error, Response->send());
+	}
+
 	void RESTAPI_board_handler::DoGet() {
 		auto id = GetBinding("id", "");
 		if (id.empty()) {
@@ -63,13 +67,12 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::MissingUUID);
 		}
 
-		AnalyticsObjects::BoardInfo B;
-		if (!StorageService()->BoardsDB().GetRecord("id", id, B)) {
-			return NotFound();
-		}
 		// Release the API mutation mutex before taking any coordinator lock.
 		{
-			std::lock_guard Guard(BoardMutationMutex);
+			std::lock_guard Guard(BoardVenuePolicy::MutationMutex);
+			AnalyticsObjects::BoardInfo B;
+			if (!DB_.GetRecord("id", id, B))
+				return NotFound();
 			// Remove the durable board before deregistration.
 			if (!StorageService()->BoardsDB().DeleteRecord("id", id))
 				return InternalError(RESTAPI::Errors::InternalError);
@@ -99,7 +102,7 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::VenueMustExist);
 
 		ProvObjects::CreateObjectInfo(RawObject, UserInfo_.userinfo, NewObject.info);
-		std::unique_lock Guard(BoardMutationMutex);
+		std::unique_lock Guard(BoardVenuePolicy::MutationMutex);
 		std::vector<AnalyticsObjects::BoardInfo> Matches;
 		if (!BoardVenuePolicy::FindBoards(DB_, VenueId, true, Matches))
 			return InternalError(RESTAPI::Errors::InternalError);
@@ -141,15 +144,23 @@ namespace OpenWifi {
 			if (!ParseSingleVenue(RawObject, NewObject))
 				return BadRequest(RESTAPI::Errors::InvalidJSONDocument,
 					"Exactly one valid venue UUID and a positive interval are required");
+			// Reject reassignment even when the requested venue does not exist.
+			AnalyticsObjects::BoardInfo Snapshot;
+			if (!DB_.GetRecord("id", id, Snapshot)) return NotFound();
+			if (!BoardVenuePolicy::CanUpdateVenue(Snapshot, NewObject))
+				return BoardVenueChangeRejected();
 			bool VenueExists = false;
 			if (!SDK::Prov::Venue::Exists(this, NewObject.venueList.front().id, VenueExists))
 				return InternalError(RESTAPI::Errors::InternalError);
 			if (!VenueExists) return BadRequest(RESTAPI::Errors::VenueMustExist);
 		}
 
-		std::unique_lock Guard(BoardMutationMutex);
+		std::unique_lock Guard(BoardVenuePolicy::MutationMutex);
 		AnalyticsObjects::BoardInfo Existing;
 		if (!DB_.GetRecord("id", id, Existing)) return NotFound();
+		// Recheck under the mutation lock; the earlier read was only a preflight.
+		if (!BoardVenuePolicy::ApplyVenueUpdate(Existing, NewObject, HasVenue))
+			return BoardVenueChangeRejected();
 		if (HasVenue) {
 			std::vector<AnalyticsObjects::BoardInfo> Matches;
 			const auto &VenueId = NewObject.venueList.front().id;
@@ -158,8 +169,7 @@ namespace OpenWifi {
 			if (std::any_of(Matches.begin(), Matches.end(), [&](const auto &B) {
 					return B.info.id != id;
 				}))
-				return BoardConflict("Target venue already has another board");
-			Existing.venueList = NewObject.venueList;
+				return BoardConflict("Venue already has another board");
 		}
 		ProvObjects::UpdateObjectInfo(RawObject, UserInfo_.userinfo, Existing.info);
 		if (!DB_.UpdateRecord("id", Existing.info.id, Existing)) {
@@ -167,7 +177,7 @@ namespace OpenWifi {
 				std::vector<AnalyticsObjects::BoardInfo> Matches;
 				if (BoardVenuePolicy::FindBoards(DB_, Existing.venueList.front().id, true, Matches) &&
 					std::any_of(Matches.begin(), Matches.end(), [&](const auto &B) { return B.info.id != id; }))
-					return BoardConflict("Target venue already has another board");
+					return BoardConflict("Venue already has another board");
 			}
 			return InternalError(RESTAPI::Errors::RecordNotUpdated);
 		}

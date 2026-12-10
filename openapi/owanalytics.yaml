@@ -90,6 +90,47 @@ components:
               items:
                 $ref: '#/components/schemas/VenueInfo'
 
+    BoardVenueWrite:
+      description: Exactly one valid venue with a positive sampling interval for explicit venue writes.
+      allOf:
+        - $ref: '#/components/schemas/VenueInfo'
+        - type: object
+          required: [id, interval]
+          properties:
+            interval:
+              type: integer
+              minimum: 1
+              description: Monitoring interval in seconds.
+
+    BoardCreate:
+      allOf:
+        - $ref: '#/components/schemas/ObjectInfo'
+        - type: object
+          required: [venueList]
+          properties:
+            venueList:
+              type: array
+              minItems: 1
+              maxItems: 1
+              items:
+                $ref: '#/components/schemas/BoardVenueWrite'
+
+    BoardUpdate:
+      allOf:
+        - $ref: '#/components/schemas/ObjectInfo'
+        - type: object
+          properties:
+            venueList:
+              description: >-
+                Optional. When supplied, exactly one venue with a positive interval
+                is required and its UUID must match the existing primary venue.
+                Omit to preserve legacy venue configuration, including a zero interval.
+              type: array
+              minItems: 1
+              maxItems: 1
+              items:
+                $ref: '#/components/schemas/BoardVenueWrite'
+
     BoardInfoList:
       type: object
       properties:
@@ -965,22 +1006,29 @@ paths:
         - Boards
       operationId: createBoard
       summary: Create a board
+      description: >-
+        Create a board for exactly one venue with a positive monitoring interval.
+        If one board already has the identical configuration, return it without
+        changing its metadata or history. Different configurations or conflicting
+        duplicate boards for that venue return HTTP 409. The path id must be 0;
+        any other value returns HTTP 400.
       parameters:
         - in: path
           name: id
           schema:
             type: string
-            format: uuid
+            enum: ['0']
           required: true
-          example: value should be 0 for a post
+          example: '0'
       requestBody:
+        required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/BoardInfo'
+              $ref: '#/components/schemas/BoardCreate'
       responses:
         200:
-          description: Return the created board
+          description: Return the created or existing identical board
           content:
             application/json:
               schema:
@@ -991,11 +1039,20 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          description: A different configuration or conflicting duplicate boards already exist for the venue.
     put:
       tags:
         - Boards
       operationId: modifyBoard
       summary: Modify a board
+      description: >-
+        The associated venue UUID is immutable. A different UUID returns HTTP 400
+        without changing the board or its history. Name, description, interval,
+        retention and monitorSubVenues may be changed. Explicit venueList updates
+        require exactly one venue and a positive interval in seconds. Omission of
+        venueList preserves legacy settings; zero in a legacy board means
+        unthrottled sampling. Create a separate board to monitor another venue.
       parameters:
         - in: path
           name: id
@@ -1004,10 +1061,11 @@ paths:
             format: uuid
           required: true
       requestBody:
+        required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/BoardInfo'
+              $ref: '#/components/schemas/BoardUpdate'
       responses:
         200:
           description: Return the updated board
@@ -1021,6 +1079,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          description: Conflicting duplicate boards exist for the same venue.
 
   /board/{id}/devices:
     get:
@@ -1090,9 +1150,31 @@ paths:
           required: false
         - in: query
           name: maxRecords
+          description: >-
+            Positive record limit, default 1000 when neither limit parameter is
+            supplied. The server maximum is configurable using
+            openwifi.restapi.timepoints.maxrecords (default 1000).
+            Invalid, excessive, duplicate or combined limit parameters return HTTP 400.
           schema:
             type: integer
-            default: 100
+            format: int64
+            minimum: 1
+            default: 1000
+          required: false
+        - in: query
+          name: limit
+          description: Alternative to maxRecords; do not supply both. The same server maximum applies.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          required: false
+        - in: query
+          name: LatestPerDevice
+          description: Return latest timepoints per device, subject to the same record limit.
+          schema:
+            type: boolean
+            default: false
           required: false
         - in: query
           name: statsOnly

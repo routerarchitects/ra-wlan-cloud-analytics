@@ -2,11 +2,16 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace OpenWifi::BoardVenuePolicy {
+	// API mutations and automatic retirement share this process-local lock.
+	// Never acquire the coordinator mutex while holding this lock in an API handler.
+	inline std::mutex MutationMutex;
+
 	inline bool NormalizeUUID(std::string &Id) {
 		if (Id.size() != 36)
 			return false;
@@ -36,6 +41,25 @@ namespace OpenWifi::BoardVenuePolicy {
 		return std::any_of(B.venueList.begin(), B.venueList.end(), [&](const auto &V) {
 			return SameUUID(V.id, VenueId);
 		});
+	}
+
+	// Explicit updates must keep the existing primary venue. Omitted venueList
+	// preserves legacy configuration; explicit updates may normalize a legacy list.
+	template <typename Board>
+	bool CanUpdateVenue(const Board &Existing, const Board &Requested) {
+		return Requested.venueList.size() == 1 &&
+			MatchesVenue(Existing, Requested.venueList.front().id, true);
+	}
+
+	template <typename Board>
+	bool ApplyVenueUpdate(Board &Existing, const Board &Requested, bool HasVenue) {
+		if (!HasVenue) return true;
+		if (!CanUpdateVenue(Existing, Requested)) return false;
+		auto Venue = Requested.venueList.front();
+		// Keep the stored identity spelling stable for existing watchers/history.
+		Venue.id = Existing.venueList.front().id;
+		Existing.venueList = {Venue};
+		return true;
 	}
 
 	// A retry reuses the board without modifying metadata or deleting history.

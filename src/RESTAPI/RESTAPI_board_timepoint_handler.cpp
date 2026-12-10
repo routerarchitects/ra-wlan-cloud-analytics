@@ -6,6 +6,8 @@
 #include "StorageService.h"
 #include "TimepointGrouping.h"
 #include "TimepointResponse.h"
+#include "TimepointRequestLimit.h"
+#include "framework/MicroServiceFuncs.h"
 
 #include <algorithm>
 #include <charconv>
@@ -71,11 +73,18 @@ namespace OpenWifi {
 
 		auto fromDate = GetParameter("fromDate", 0);
 		auto endDate = GetParameter("endDate", 0);
-		std::uint64_t maxRecords;
-		if (Request->has("limit"))
-			maxRecords = QB_.Limit;
-		else
-			maxRecords = GetParameter("maxRecords", 1000);
+		const auto maximum = TimepointRequestLimit::ParseMaximum(
+			MicroServiceConfigGetString("openwifi.restapi.timepoints.maxrecords", "1000"));
+		if (!maximum) {
+			poco_error(Logger(), "Invalid openwifi.restapi.timepoints.maxrecords; expected an integer >= 1000.");
+			return InternalError(RESTAPI::Errors::InternalError);
+		}
+		// Read the actual URI query parameters, not HTTP headers or QB_ defaults.
+		const auto requested = TimepointRequestLimit::Resolve(Parameters_, *maximum);
+		if (!requested)
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters,
+				fmt::format("Specify at most one of maxRecords or limit, between 1 and {}", *maximum));
+		const auto maxRecords = *requested;
 
 		auto statsOnly = GetBoolParameter("statsOnly");
 		auto pointsOnly = GetBoolParameter("pointsOnly");

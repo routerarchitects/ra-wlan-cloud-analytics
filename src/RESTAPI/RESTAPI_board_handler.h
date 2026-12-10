@@ -31,5 +31,6 @@ namespace OpenWifi {
 		void DoPut() final;
 		void DoDelete() final;
 		void BoardConflict(const std::string &Reason);
+		void BoardVenueChangeRejected();
 	};
 } // namespace OpenWifi

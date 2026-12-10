@@ -3,6 +3,7 @@
 //
 
 #include "VenueCoordinator.h"
+#include "RESTAPI/BoardVenuePolicy.h"
 #include "StorageService.h"
 #include "TelemetryFilter.h"
 #include "VenueWatcher.h"
@@ -102,12 +103,25 @@ namespace OpenWifi {
 	}
 
 	void VenueCoordinator::RetireBoard(const AnalyticsObjects::BoardInfo &B) {
+		// Lock order: coordinator, then board mutation. API handlers release
+		// MutationMutex before invoking coordinator methods.
+		std::lock_guard CoordinatorGuard(Mutex_);
+		std::lock_guard MutationGuard(BoardVenuePolicy::MutationMutex);
+		AnalyticsObjects::BoardInfo Current;
+		if (B.venueList.empty() ||
+			!StorageService()->BoardsDB().GetRecord("id", B.info.id, Current) ||
+			!BoardVenuePolicy::MatchesVenue(Current, B.venueList.front().id, true))
+			return;
 		Logger().error(fmt::format(
 			"Venue board '{}' is no longer in the system. Retiring its associated board.",
-			B.venueList[0].name));
-		StopBoard(B.info.id);
-		StorageService()->BoardsDB().DeleteRecord("id", B.info.id);
-		StorageService()->TimePointsDB().DeleteRecords(fmt::format(" boardId='{}' ", B.info.id));
+			Current.venueList.front().name));
+		if (!StorageService()->BoardsDB().DeleteRecord("id", Current.info.id)) {
+			poco_error(Logger(), "Could not retire board; keeping its watcher and history.");
+			return;
+		}
+		StopBoard(Current.info.id);
+		if (!StorageService()->TimePointsDB().DeleteBoard(Current.info.id))
+			poco_error(Logger(), "Could not delete timepoints for retired board.");
 	}
 
 	bool VenueCoordinator::GetDevicesForBoard(const AnalyticsObjects::BoardInfo &B,
@@ -190,21 +204,19 @@ namespace OpenWifi {
 				StopBoard(id);
 				return;
 			}
-			// Apply an interval-only edit even if device discovery is temporarily
-			// unavailable. A venue move still rebuilds the watcher on success.
+			// Venue identity is immutable; do not rebuild a watcher for a different venue.
+			// Apply interval changes even if device discovery is temporarily unavailable.
 			const auto CurrentWatcher = Watchers_.find(id);
-			if (CurrentWatcher != Watchers_.end() && CurrentWatcher->second->Venue() == B.venueList[0].id)
-				CurrentWatcher->second->SetInterval(B.venueList[0].interval);
+			if (CurrentWatcher != Watchers_.end()) {
+				if (!BoardVenuePolicy::SameUUID(CurrentWatcher->second->Venue(), B.venueList.front().id)) {
+					poco_error(Logger(), "Unexpected venue change for board; ignoring update.");
+					return;
+				}
+				CurrentWatcher->second->SetInterval(B.venueList.front().interval);
+			}
 			std::vector<uint64_t> Devices;
 			bool VenueExists = true;
 			if (GetDevicesForBoard(B, Devices, VenueExists)) {
-				const auto Watcher = Watchers_.find(id);
-				if (Watcher != Watchers_.end() && Watcher->second->Venue() != B.venueList[0].id) {
-					// Venue identity is immutable in a watcher/AP; rebuild on a venue move.
-					StopBoard(id);
-					StartBoardWithDevices(B, Devices);
-					return;
-				}
 				auto it = ExistingBoards_.find(id);
 				if (it != ExistingBoards_.end()) {
 					if (it->second != Devices) {
