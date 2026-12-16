@@ -9,6 +9,8 @@
 #include "storage_boards.h"
 #include "framework/OpenWifiTypes.h"
 #include "framework/RESTAPI_utils.h"
+#include "fmt/format.h"
+#include <utility>
 
 namespace OpenWifi {
 
@@ -61,3 +63,32 @@ void ORM::DB<OpenWifi::BoardDBRecordType, OpenWifi::AnalyticsObjects::BoardInfo>
 	Out.set<5>(In.info.modified);
 	Out.set<6>(OpenWifi::RESTAPI_utils::to_string(In.venueList));
 }
+
+namespace OpenWifi {
+	bool BoardsDB::GetRetentionPage(const std::string &AfterId, uint64_t Limit, RecordVec &Records) {
+		Records.clear();
+		try {
+			// Keyset pagination is stable when earlier boards are inserted/deleted.
+			const auto Where = AfterId.empty() ? std::string{} :
+				fmt::format(" where id > '{}'", ORM::Escape(AfterId));
+			const auto SQL = "select " + SelectFields() + " from " + TableName_ +
+				Where + " order by id ASC " + ComputeRange(0, Limit);
+			RecordList Raw;
+			if (!Join(SQL, Raw))
+				return false;
+			Records.reserve(Raw.size());
+			for (const auto &Row : Raw) {
+				AnalyticsObjects::BoardInfo Board;
+				Convert(Row, Board);
+				Records.emplace_back(std::move(Board));
+			}
+			return true;
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+		} catch (const std::exception &E) {
+			poco_error(Logger(), fmt::format("Could not read retention page: {}", E.what()));
+		}
+		Records.clear();
+		return false;
+	}
+} // namespace OpenWifi

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -105,7 +106,11 @@ namespace OpenWifi {
 					return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 				}
 
-				ParseParameters();
+				try {
+					ParseParameters();
+				} catch (const std::out_of_range &) {
+					return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+				}
 				if (Request->getMethod() == Poco::Net::HTTPRequest::HTTP_GET)
 					return DoGet();
 				else if (Request->getMethod() == Poco::Net::HTTPRequest::HTTP_POST)

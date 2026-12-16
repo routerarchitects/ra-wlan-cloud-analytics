@@ -28,65 +28,58 @@ namespace OpenWifi {
 	}
 
 	void WifiClientCache::onTimer([[maybe_unused]] Poco::Timer &timer) {
-		std::vector<std::pair<std::string, std::string>> WifiClients;
-		if (StorageService()->WifiClientHistoryDB().GetClientMacs(WifiClients)) {
-			//  Let's replace current cache...
+		{
 			std::lock_guard G(Mutex_);
-			Cache_.clear();
-			for (const auto &mac : WifiClients)
-				AddSerialNumber(mac.second, mac.first, G);
+			if (!Refresh_.Begin()) return;
+		}
+		try {
+			std::vector<std::pair<std::string, std::string>> WifiClients;
+			const bool loaded = StorageService()->WifiClientHistoryDB().GetClientMacs(WifiClients);
+			if (!loaded) {
+				std::lock_guard G(Mutex_);
+				Refresh_.End();
+				return;
+			}
+			std::size_t invalid = 0;
+			auto next = WifiCacheIndex::Build(WifiClients, invalid);
+			bool published;
+			{
+				std::lock_guard G(Mutex_);
+				published = Refresh_.Apply(next);
+				if (published) Cache_.swap(next);
+				Refresh_.End();
+			}
+			// The old snapshot (and DB rows) are freed outside the mutex.
+			if (!published) {
+				poco_warning(Logger(), "Client cache refresh exceeded mutation budget; keeping live index.");
+			}
+			if (invalid)
+				poco_warning(Logger(), fmt::format("Client cache ignored {} malformed MAC rows.", invalid));
+		} catch (...) {
+			{
+				std::lock_guard G(Mutex_);
+				Refresh_.End();
+			}
+			poco_warning(Logger(), "Client cache refresh failed; keeping live index.");
 		}
 	}
 
 	void WifiClientCache::AddSerialNumber(const std::string &venue_id, const std::string &S) {
+		uint64_t number = 0;
+		if (!WifiCacheIndex::Parse(S, number)) return;
 		std::lock_guard G(Mutex_);
-		AddSerialNumber(venue_id, S, G);
-	}
-
-	void
-	WifiClientCache::AddSerialNumber(const std::string &venue_id, const std::string &S,
-									 [[maybe_unused]] std::lock_guard<std::recursive_mutex> &G) {
-		auto VenueIt = Cache_.find(venue_id);
-		if (VenueIt == Cache_.end()) {
-			Cache_.insert(std::pair(venue_id, Cache{}));
-			VenueIt = Cache_.find(venue_id);
-		}
-
-		uint64_t SN = std::stoull(S, nullptr, 16);
-		if (std::find(std::begin(VenueIt->second.SNs_), std::end(VenueIt->second.SNs_), SN) ==
-			std::end(VenueIt->second.SNs_)) {
-			auto insert_point =
-				std::lower_bound(VenueIt->second.SNs_.begin(), VenueIt->second.SNs_.end(), SN);
-			VenueIt->second.SNs_.insert(insert_point, SN);
-
-			auto R = ReverseSerialNumber(S);
-			uint64_t RSN = std::stoull(R, nullptr, 16);
-			auto rev_insert_point = std::lower_bound(VenueIt->second.Reverse_SNs_.begin(),
-													 VenueIt->second.Reverse_SNs_.end(), RSN);
-			VenueIt->second.Reverse_SNs_.insert(rev_insert_point, RSN);
-		}
+		WifiCacheIndex::Add(Cache_[venue_id], number);
+		// Also record an already-present MAC: it may be absent from the DB snapshot.
+		Refresh_.Record(venue_id, number, true);
 	}
 
 	void WifiClientCache::DeleteSerialNumber(const std::string &venue_id, const std::string &S) {
+		uint64_t number = 0;
+		if (!WifiCacheIndex::Parse(S, number)) return;
 		std::lock_guard G(Mutex_);
-
-		uint64_t SN = std::stoull(S, nullptr, 16);
-
-		auto VenueIt = Cache_.find(venue_id);
-		if (VenueIt == Cache_.end())
-			return;
-		auto It = std::find(VenueIt->second.SNs_.begin(), VenueIt->second.SNs_.end(), SN);
-		if (It != VenueIt->second.SNs_.end()) {
-			VenueIt->second.SNs_.erase(It);
-
-			auto R = ReverseSerialNumber(S);
-			uint64_t RSN = std::stoull(R, nullptr, 16);
-			auto RIt = std::find(VenueIt->second.Reverse_SNs_.begin(),
-								 VenueIt->second.Reverse_SNs_.end(), RSN);
-			if (RIt != VenueIt->second.Reverse_SNs_.end()) {
-				VenueIt->second.Reverse_SNs_.erase(RIt);
-			}
-		}
+		auto venue = Cache_.find(venue_id);
+		if (venue != Cache_.end()) WifiCacheIndex::Remove(venue->second, number);
+		Refresh_.Record(venue_id, number, false);
 	}
 
 	uint64_t Reverse(uint64_t N) {
@@ -107,8 +100,8 @@ namespace OpenWifi {
 
 		if (S.length() == 12) {
 			uint64_t SN = std::stoull(S, nullptr, 16);
-			auto It = std::find(SNArr.begin(), SNArr.end(), SN);
-			if (It != SNArr.end()) {
+			auto It = std::lower_bound(SNArr.begin(), SNArr.end(), SN);
+			if (It != SNArr.end() && *It == SN) {
 				A.push_back(ReverseResult ? Reverse(*It) : *It);
 			}
 		} else if (S.length() < 12) {
